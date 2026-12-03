@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.AsyncEx;
@@ -8,6 +7,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
 using Foundatio.Tests.Messaging;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -16,6 +16,7 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
 {
     private readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
     protected readonly string ConnectionString = connectionString;
+    protected virtual bool UsesQuorumQueues => true;
 
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
@@ -283,50 +284,69 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     }
 
     [Fact]
-    public async Task PublishAsync_WithPriority_DeliversHighPriorityFirst()
+    public async Task PublishAsync_WithQueuedPriorities_UsesQueueSpecificPriorityLevels()
     {
-        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
 
         // Arrange
-        string topic = $"test_topic_priority_{DateTime.UtcNow.Ticks}";
-        string queueName = $"{topic}_{Guid.NewGuid():N}";
-
-        await using var publisher = new RabbitMQMessageBus(o => o
-            .ConnectionString(ConnectionString)
-            .SubscriptionQueueName(queueName)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .UseQuorumQueues()
-            .UseMessagePriority()
-            .PrefetchCount(1)
-            .LoggerFactory(Log));
-
-        await publisher.PublishAsync(new SimpleMessageA { Data = "low" },
-            new MessageOptions { Properties = { ["Priority"] = "1" } }, TestCancellationToken);
-        await publisher.PublishAsync(new SimpleMessageA { Data = "high" },
-            new MessageOptions { Properties = { ["Priority"] = "10" } }, TestCancellationToken);
-        await publisher.PublishAsync(new SimpleMessageA { Data = "medium" },
-            new MessageOptions { Properties = { ["Priority"] = "5" } }, TestCancellationToken);
-
-        await Task.Delay(TimeSpan.FromMilliseconds(500), TestCancellationToken);
-
-        var received = new ConcurrentQueue<string>();
-        var countdownEvent = new AsyncCountdownEvent(3);
-
-        // Act
-        await publisher.SubscribeAsync<SimpleMessageA>(msg =>
+        var factory = new ConnectionFactory { Uri = new Uri(ConnectionString) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        var version = RabbitMQMessageBus.ParseServerVersion(connection.ServerProperties);
+        Assert.NotNull(version);
+        string topic = $"priority-{Guid.NewGuid():N}";
+        await using var bus = new RabbitMQMessageBus(options =>
         {
-            received.Enqueue(msg.Data!);
-            countdownEvent.Signal();
-        }, TestCancellationToken);
+            options.ConnectionString(ConnectionString)
+                .Topic(topic)
+                .SubscriptionQueueName($"{topic}-queue")
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .PublisherConfirmsEnabled(true)
+                .PrefetchCount(1)
+                .LoggerFactory(Log);
+            return UsesQuorumQueues ? options.UseQuorumQueues() : options.UseMessagePriority();
+        });
+        var received = new ConcurrentQueue<string>();
+        var remaining = new AsyncCountdownEvent(4);
+        var warmupReceived = new AsyncManualResetEvent();
+        var releaseWarmup = new AsyncManualResetEvent();
 
-        await countdownEvent.WaitAsync(TimeSpan.FromSeconds(10));
+        try
+        {
+            await bus.SubscribeAsync<SimpleMessageA>(async message =>
+            {
+                if (String.Equals(message.Data, "warmup", StringComparison.Ordinal))
+                {
+                    warmupReceived.Set();
+                    await releaseWarmup.WaitAsync(TestCancellationToken);
+                    return;
+                }
 
-        // Assert
-        var messages = received.ToArray();
-        Assert.Equal(3, messages.Length);
-        Assert.Equal("high", messages[0]);
-        Assert.Equal("medium", messages[1]);
-        Assert.Equal("low", messages[2]);
+                received.Enqueue(message.Data!);
+                remaining.Signal();
+            }, TestCancellationToken);
+            await bus.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+            await warmupReceived.WaitAsync(TestCancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+            // Act
+            foreach (var (message, rank) in new[] { ("five-a", "5"), ("ten-a", "10"), ("five-b", "5"), ("ten-b", "10") })
+            {
+                await bus.PublishAsync(new SimpleMessageA { Data = message },
+                    new MessageOptions { Properties = { ["Priority"] = rank } }, TestCancellationToken);
+            }
+
+            releaseWarmup.Set();
+            await remaining.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // Assert
+            string[] expected = UsesQuorumQueues && version < new Version(4, 3)
+                ? ["five-a", "ten-a", "five-b", "ten-b"]
+                : ["ten-a", "ten-b", "five-a", "five-b"];
+            Assert.Equal(expected, received.ToArray());
+        }
+        finally
+        {
+            releaseWarmup.Set();
+        }
     }
 
     [Fact]
