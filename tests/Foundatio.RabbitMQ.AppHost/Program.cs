@@ -1,13 +1,15 @@
 using Projects;
 
 var builder = DistributedApplication.CreateBuilder(args);
+string? testContainerPrefix = builder.Configuration["RabbitMQ:TestContainerPrefix"];
 
 builder.AddRabbitMQ("messaging")
     .WithManagementPlugin();
 
 builder.AddContainer("messaging-delayed", "foundatiorabbitmq-rabbitmq-delayed", "latest")
     .WithEndpoint(targetPort: 5672, name: "amqp", scheme: "tcp")
-    .WithEndpoint(targetPort: 15672, name: "management", scheme: "http");
+    .WithEndpoint(targetPort: 15672, name: "management", scheme: "http")
+    .WithHttpHealthCheck("/", endpointName: "management");
 
 var containerMemoryLimits = new[] { "384m", "448m", "512m" };
 var chaosHostnames = new[] { "chaos1", "chaos2", "chaos3" };
@@ -24,15 +26,25 @@ for (int nodeIndex = 0; nodeIndex < 3; nodeIndex++)
         .WithEnvironment("RABBITMQ_NODENAME", $"rabbit@{hostname}")
         .WithEnvironment("RABBITMQ_ERLANG_COOKIE", "aspire-chaos-cluster-cookie")
         .WithBindMount($"config/chaos-{nodeIndex + 1}.conf", "/etc/rabbitmq/conf.d/99-limits.conf", isReadOnly: true)
-        .WithEndpoint(targetPort: 5672, name: "amqp", scheme: "tcp")
+        // Aspire's proxy can still accept TCP connections after the broker stops.
+        .WithEndpoint(targetPort: 5672, name: "amqp", scheme: "tcp", isProxied: testContainerPrefix is null)
         .WithEndpoint(targetPort: 15672, name: "management", scheme: "http")
         .WithEndpoint(targetPort: 15692, name: "prometheus", scheme: "http")
         .WithHttpHealthCheck("/metrics", endpointName: "prometheus");
+
+    if (testContainerPrefix is not null)
+        chaosNode.WithContainerName($"{testContainerPrefix}-{chaosNode.Resource.Name}");
 
     if (nodeIndex > 0)
         chaosNode.WaitFor(chaosNodes[0]);
 
     chaosNodes.Add(chaosNode);
+}
+
+if (testContainerPrefix is not null)
+{
+    await builder.Build().RunAsync();
+    return;
 }
 
 var chaos1Amqp = chaosNodes[0].GetEndpoint("amqp");
