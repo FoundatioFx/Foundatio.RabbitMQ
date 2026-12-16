@@ -497,8 +497,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to republish message ({MessageId}), acknowledging to prevent infinite retry", envelope.BasicProperties.MessageId);
-            await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
+            _logger.LogError(ex, "Failed to republish message ({MessageId}); returning it to the queue so it is not lost", envelope.BasicProperties.MessageId);
+            if (subscriberChannel.IsOpen)
+                await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
         }
     }
 
