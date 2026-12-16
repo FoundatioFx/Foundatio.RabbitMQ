@@ -556,8 +556,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Consider channel pooling or batch publishing for high-throughput scenarios.
             using (await _lock.LockAsync(cancellationToken).AnyContext())
             {
-                if (_publisherChannel is not { IsOpen: true } channel)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+                var channel = _publisherChannel;
+                if (channel is not { IsOpen: true })
+                {
+                    if (_publisherConnection is not { IsOpen: true })
+                        throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+                    channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
+                }
 
                 // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
                 // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
@@ -652,6 +658,34 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
             _logger.LogTrace("The unique channel number for the publisher is : {ChannelNumber}", _publisherChannel.ChannelNumber);
         }
+    }
+
+    private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogWarning("Publisher channel is closed while the connection is open; recreating it");
+
+        if (_publisherChannel is { } staleChannel)
+        {
+            _publisherChannel = null;
+            await staleChannel.DisposeAsync().AnyContext();
+        }
+
+        var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+        try
+        {
+            if (_delayedExchangePluginEnabled is true)
+                await DeclareDelayedExchangeAsync(channel).AnyContext();
+            else
+                await CreateRegularExchangeAsync(channel).AnyContext();
+        }
+        catch
+        {
+            await channel.DisposeAsync().AnyContext();
+            throw;
+        }
+
+        _publisherChannel = channel;
+        return channel;
     }
 
     private Task OnPublisherConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)
@@ -852,8 +886,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Disclaimer: https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/
             // Please read the *Performance Impact* of the delayed exchange type.
             // On RabbitMQ 4.3+ this probe is skipped (see method summary); the plugin is incompatible.
-            var args = new Dictionary<string, object?> { { "x-delayed-type", ExchangeType.Fanout } };
-            await channel.ExchangeDeclareAsync(_options.Topic, "x-delayed-message", _options.IsDurable, false, args).AnyContext();
+            await DeclareDelayedExchangeAsync(channel).AnyContext();
         }
         catch (OperationInterruptedException ex)
         {
@@ -874,6 +907,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _delayedExchangePluginEnabled = success;
         return success;
+    }
+
+    private Task DeclareDelayedExchangeAsync(IChannel channel)
+    {
+        var args = new Dictionary<string, object?> { { "x-delayed-type", ExchangeType.Fanout } };
+        return channel.ExchangeDeclareAsync(_options.Topic, "x-delayed-message", _options.IsDurable, false, args);
     }
 
     private Task CreateRegularExchangeAsync(IChannel channel)
