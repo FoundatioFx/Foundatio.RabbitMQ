@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -13,6 +15,8 @@ namespace Foundatio.RabbitMQ.Tests.Messaging;
 public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     : TestWithLoggingBase(output)
 {
+    private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(30);
+
     [Fact]
     public async Task SubscribeAsync_WhenOneClassicSubscriberFails_RetriesOnlyThatSubscribersQueue()
     {
@@ -20,29 +24,161 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
         string topic = $"retry-topic-{Guid.NewGuid():N}";
         int failingDeliveries = 0;
-        var healthyDeliveries = new ConcurrentBag<string>();
+        var retriesExhausted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var healthyDeliveries = new ConcurrentQueue<string>();
+        var sentinelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var failingSubscriber = CreateClassicBus(topic);
         await using var healthySubscriber = CreateClassicBus(topic);
 
-        await failingSubscriber.SubscribeAsync<SimpleMessageA>(_ =>
+        await failingSubscriber.SubscribeAsync<SimpleMessageA>(m =>
         {
-            Interlocked.Increment(ref failingDeliveries);
+            if (m.Data == "sentinel")
+                return;
+
+            if (Interlocked.Increment(ref failingDeliveries) == 3)
+                retriesExhausted.SetResult();
+
             throw new InvalidOperationException("Simulated handler failure");
         }, TestCancellationToken);
-        await healthySubscriber.SubscribeAsync<SimpleMessageA>(m => healthyDeliveries.Add(m.Data!), TestCancellationToken);
+        await healthySubscriber.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            healthyDeliveries.Enqueue(m.Data!);
+            if (m.Data == "sentinel")
+                sentinelReceived.SetResult();
+        }, TestCancellationToken);
 
         // Act
         await healthySubscriber.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
+        await retriesExhausted.Task.WaitAsync(_timeout, TestCancellationToken);
+        await healthySubscriber.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
+        await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(["retry-me", "sentinel"], healthyDeliveries);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenRetryCannotBeRepublished_ReturnsMessageToQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int invocations = 0;
+        var succeeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"retry-topic-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .PublishRecoveryTimeout(TimeSpan.Zero)
+            .LoggerFactory(Log));
+
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            if (Interlocked.Increment(ref invocations) == 1)
+            {
+                messageBus.SimulatePublisherConnectionLost();
+                throw new InvalidOperationException("Simulated handler failure");
+            }
+
+            succeeded.TrySetResult();
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "do-not-lose-me" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        await succeeded.Task.WaitAsync(_timeout, TestCancellationToken);
+        Assert.Equal(2, Volatile.Read(ref invocations));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenQueueIsDeletedBeforeRetry_ReportsFailedRepublish()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = $"retry-queue-{Guid.NewGuid():N}";
+        var handling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queueDeleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"retry-topic-{Guid.NewGuid():N}")
+            .SubscriptionQueueName(queueName)
+            .IsSubscriptionQueueExclusive(false)
+            .SubscriptionQueueAutoDelete(false)
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .LoggerFactory(Log));
+        await messageBus.SubscribeAsync<SimpleMessageA>(async _ =>
+        {
+            handling.TrySetResult();
+            await queueDeleted.Task.WaitAsync(_timeout, TestCancellationToken);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "unroutable" }, cancellationToken: TestCancellationToken);
+        await handling.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Act
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.QueueDeleteAsync(queueName, cancellationToken: TestCancellationToken);
+        queueDeleted.SetResult();
 
         // Assert
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        while (Volatile.Read(ref failingDeliveries) < 3)
+        timeout.CancelAfter(_timeout);
+        while (!Log.LogEntries.Any(e => e.Message.StartsWith("Failed to republish message", StringComparison.Ordinal)))
             await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+    }
 
-        await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
-        Assert.Single(healthyDeliveries);
+    [Fact]
+    public async Task SubscribeAsync_WhenAcknowledgeFailsAfterRetryIsConfirmed_DoesNotReturnOriginalToQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var settlements = new ConcurrentQueue<string>();
+        var retryAcknowledged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var messageIds = new ConcurrentQueue<string?>();
+
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"retry-topic-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .LoggerFactory(Log)
+            .Build())
+        {
+            OnChannelCall = method =>
+            {
+                if (method is not (nameof(IChannel.BasicAckAsync) or nameof(IChannel.BasicNackAsync) or nameof(IChannel.BasicRejectAsync)))
+                    return;
+
+                settlements.Enqueue(method);
+                if (settlements.Count == 1)
+                    throw new InvalidOperationException("Simulated acknowledge failure");
+
+                retryAcknowledged.TrySetResult();
+            }
+        };
+        await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
+        {
+            if (m.Properties.TryGetValue("x-original-message-id", out string? originalMessageId))
+            {
+                messageIds.Enqueue(originalMessageId);
+                return;
+            }
+
+            messageIds.Enqueue(m.UniqueId);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
+        await retryAcknowledged.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal([nameof(IChannel.BasicAckAsync), nameof(IChannel.BasicAckAsync)], settlements);
+        Assert.Equal(2, messageIds.Count);
+        Assert.Single(messageIds.Distinct());
     }
 
     private RabbitMQMessageBus CreateClassicBus(string topic)

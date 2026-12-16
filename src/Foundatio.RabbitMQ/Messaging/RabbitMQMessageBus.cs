@@ -33,6 +33,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private readonly List<AmqpTcpEndpoint> _endpoints;
     private IConnection? _publisherConnection;
     private volatile IChannel? _publisherChannel;
+    private IChannel? _retryChannel;
     private volatile Subscription? _subscription;
     private bool? _delayedExchangePluginEnabled;
     private Version? _serverVersion;
@@ -170,7 +171,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         RegisterConsumerEventHandlers(consumer);
 
         // Deliveries can arrive before BasicConsumeAsync returns, and they need to find their subscription.
-        _subscription = new Subscription(connection, channel, consumer);
+        _subscription = new Subscription(connection, channel, consumer, queueName);
         await channel.BasicConsumeAsync(queueName, _options.AcknowledgementStrategy == AcknowledgementStrategy.FireAndForget, consumer, cancellationToken: cancellationToken).AnyContext();
         _logger.LogTrace("The unique channel number for the subscriber is : {ChannelNumber}", channel.ChannelNumber);
     }
@@ -300,6 +301,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
+    private Task OnSubscriberConnectionOnQueueNameChangedAfterRecoveryAsync(object sender, QueueNameChangedAfterRecoveryEventArgs e)
+    {
+        if (_subscription is { } subscription && String.Equals(subscription.QueueName, e.NameBefore, StringComparison.Ordinal))
+            subscription.QueueName = e.NameAfter;
+
+        return Task.CompletedTask;
+    }
+
     private Task OnConsumerShutdownAsync(object sender, ShutdownEventArgs e)
     {
         _logger.LogInformation(e.Exception, "Consumer shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
@@ -371,13 +380,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         {
             // SendMessageToSubscribersAsync already logged the error
             if (CanSettle(subscriberChannel, envelope))
-                await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
+                await HandleDeliveryLimitsAsync(envelope, subscription).AnyContext();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error handling message ({MessageId}): {Message}", envelope.BasicProperties.MessageId, ex.Message);
             if (CanSettle(subscriberChannel, envelope))
-                await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
+                await HandleDeliveryLimitsAsync(envelope, subscription).AnyContext();
         }
     }
 
@@ -393,8 +402,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return false;
     }
 
-    private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
+    private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, Subscription subscription)
     {
+        var subscriberChannel = subscription.Channel;
+
         // Rule 1: If the limit is negative, reject regardless of queue type
         if (_options.DeliveryLimit < 0)
         {
@@ -452,11 +463,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         else
         {
-            await RepublishMessageWithIncrementedDeliveryCountAsync(envelope, subscriberChannel, retryCount).AnyContext();
+            await RepublishMessageWithIncrementedDeliveryCountAsync(envelope, subscription, retryCount).AnyContext();
         }
     }
 
-    private async Task RepublishMessageWithIncrementedDeliveryCountAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel, long currentRetryCount)
+    private async Task RepublishMessageWithIncrementedDeliveryCountAsync(BasicDeliverEventArgs envelope, Subscription subscription, long currentRetryCount)
     {
         string? originalMessageId = GetOriginalMessageIdFromHeader(envelope);
         var properties = new BasicProperties(envelope.BasicProperties)
@@ -477,17 +488,53 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         try
         {
-            await EnsureTopicCreatedAsync(envelope.CancellationToken).AnyContext();
-            await PublishMessageAsync(envelope.Exchange, envelope.RoutingKey, envelope.Body, properties, envelope.CancellationToken).AnyContext();
-            await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-
-            _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
-                envelope.BasicProperties.MessageId, originalMessageId, currentRetryCount + 1);
+            await PublishRetryAsync(subscription.QueueName, envelope.Body, properties, envelope.CancellationToken).AnyContext();
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to republish message ({MessageId}), acknowledging to prevent infinite retry", envelope.BasicProperties.MessageId);
-            await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
+            _logger.LogError(ex, "Failed to republish message ({MessageId}); returning it to the queue", envelope.BasicProperties.MessageId);
+            if (CanSettle(subscription.Channel, envelope))
+                await subscription.Channel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+
+            return;
+        }
+
+        await subscription.Channel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
+        _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
+            envelope.BasicProperties.MessageId, originalMessageId, currentRetryCount + 1);
+    }
+
+    /// <summary>
+    /// Publishes straight to one queue through the default exchange, because the topic exchange would deliver the
+    /// retry to every subscriber. Always waits for the broker to confirm it, as the original is acknowledged next.
+    /// </summary>
+    private async Task PublishRetryAsync(string queueName, ReadOnlyMemory<byte> body, BasicProperties properties, CancellationToken cancellationToken)
+    {
+        await WaitForPublisherRecoveryAsync(cancellationToken).AnyContext();
+        ThrowIfPublisherBlocked();
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(_factory.ContinuationTimeout);
+
+        var channel = await GetRetryChannelAsync(timeout.Token).AnyContext();
+        await channel.BasicPublishAsync(String.Empty, queueName, mandatory: true, properties, body, timeout.Token).AnyContext();
+    }
+
+    private async Task<IChannel> GetRetryChannelAsync(CancellationToken cancellationToken)
+    {
+        using (await _lock.LockAsync(cancellationToken).AnyContext())
+        {
+            if (_retryChannel is { IsOpen: true } openChannel)
+                return openChannel;
+
+            var channel = await CreatePublisherChannelAsync(true, cancellationToken).AnyContext();
+            var closedChannel = _retryChannel;
+            _retryChannel = channel;
+
+            if (closedChannel is not null)
+                await closedChannel.DisposeAsync().AnyContext();
+
+            return channel;
         }
     }
 
@@ -527,23 +574,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         await _resiliencePolicy.ExecuteAsync(async _ =>
         {
-            if (!_publisherReady.IsSet)
-            {
-                if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
-                _logger.LogDebug("Publisher waiting for connection recovery...");
-                try
-                {
-                    await _publisherReady.WaitAsync(cancellationToken)
-                        .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
-                }
-                catch (TimeoutException)
-                {
-                    throw new MessageBusException(
-                        $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
-                }
-            }
+            await WaitForPublisherRecoveryAsync(cancellationToken).AnyContext();
 
             // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
             // Consider channel pooling or batch publishing for high-throughput scenarios.
@@ -558,15 +589,41 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                     channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
                 }
 
-                // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
-                // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
-                if (_isPublisherBlocked)
-                    throw new MessageBusException(
-                        $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
+                ThrowIfPublisherBlocked();
 
                 await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
         }, cancellationToken).AnyContext();
+    }
+
+    private async Task WaitForPublisherRecoveryAsync(CancellationToken cancellationToken)
+    {
+        if (_publisherReady.IsSet)
+            return;
+
+        if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
+            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+        _logger.LogDebug("Publisher waiting for connection recovery...");
+        try
+        {
+            await _publisherReady.WaitAsync(cancellationToken)
+                .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
+        }
+        catch (TimeoutException)
+        {
+            throw new MessageBusException(
+                $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
+        }
+    }
+
+    private void ThrowIfPublisherBlocked()
+    {
+        // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
+        // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
+        if (_isPublisherBlocked)
+            throw new MessageBusException(
+                $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
     }
 
     protected virtual IMessage ConvertToMessage(BasicDeliverEventArgs envelope)
@@ -617,7 +674,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             _isPublisherBlocked = false;
             _publisherBlockedReason = null;
 
-            _publisherChannel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+            _publisherChannel = await CreatePublisherChannelAsync(_options.PublisherConfirmsEnabled, cancellationToken).AnyContext();
 
             // We first attempt to create "x-delayed-type". For this the rabbitmq_delayed_message_exchange plugin should be installed.
             // However, if the plugin is not installed this will throw an exception. In that case
@@ -645,7 +702,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 _isPublisherBlocked = false;
                 _publisherBlockedReason = null;
 
-                _publisherChannel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+                _publisherChannel = await CreatePublisherChannelAsync(_options.PublisherConfirmsEnabled, cancellationToken).AnyContext();
                 await CreateRegularExchangeAsync(_publisherChannel).AnyContext();
             }
 
@@ -657,7 +714,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         _logger.LogWarning("Publisher channel is closed while the connection is open; recreating it");
 
-        var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+        var channel = await CreatePublisherChannelAsync(_options.PublisherConfirmsEnabled, cancellationToken).AnyContext();
         try
         {
             await DeclareExchangeAsync(channel).AnyContext();
@@ -803,12 +860,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return _factory.CreateConnectionAsync(_endpoints, cancellationToken);
     }
 
-    private Task<IChannel> CreatePublisherChannelAsync(CancellationToken cancellationToken)
+    private Task<IChannel> CreatePublisherChannelAsync(bool confirmsEnabled, CancellationToken cancellationToken)
     {
         if (_publisherConnection is null)
             throw new MessageBusException("Publisher connection must be initialized before creating a channel.");
 
-        if (_options.PublisherConfirmsEnabled)
+        if (confirmsEnabled)
         {
             var channelOptions = new CreateChannelOptions(
                 publisherConfirmationsEnabled: true,
@@ -1011,6 +1068,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 _publisherChannel = null;
             }
 
+            if (_retryChannel is not null)
+            {
+                await _retryChannel.DisposeAsync().AnyContext();
+                _retryChannel = null;
+            }
+
             if (_publisherConnection is not null)
             {
                 UnregisterPublisherConnectionEventHandlers();
@@ -1102,6 +1165,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         connection.ConnectionRecoveryErrorAsync += OnSubscriberConnectionOnConnectionRecoveryErrorAsync;
         connection.ConnectionShutdownAsync += OnSubscriberConnectionOnConnectionShutdownAsync;
         connection.ConnectionUnblockedAsync += OnSubscriberConnectionOnConnectionUnblockedAsync;
+        connection.QueueNameChangedAfterRecoveryAsync += OnSubscriberConnectionOnQueueNameChangedAfterRecoveryAsync;
         connection.RecoveringConsumerAsync += OnSubscriberConnectionOnRecoveringConsumerAsync;
         connection.RecoverySucceededAsync += OnSubscriberConnectionOnRecoverySucceededAsync;
     }
@@ -1113,6 +1177,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         connection.ConnectionRecoveryErrorAsync -= OnSubscriberConnectionOnConnectionRecoveryErrorAsync;
         connection.ConnectionShutdownAsync -= OnSubscriberConnectionOnConnectionShutdownAsync;
         connection.ConnectionUnblockedAsync -= OnSubscriberConnectionOnConnectionUnblockedAsync;
+        connection.QueueNameChangedAfterRecoveryAsync -= OnSubscriberConnectionOnQueueNameChangedAfterRecoveryAsync;
         connection.RecoveringConsumerAsync -= OnSubscriberConnectionOnRecoveringConsumerAsync;
         connection.RecoverySucceededAsync -= OnSubscriberConnectionOnRecoverySucceededAsync;
     }
@@ -1171,13 +1236,15 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             new ConnectionRecoveryErrorEventArgs(new Exception("Simulated recovery failure")));
     }
 
-    private sealed class Subscription(IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
+    private sealed class Subscription(IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer, string queueName)
     {
+        private volatile string _queueName = queueName;
         private volatile bool _isConnectionRecovering;
 
         public IConnection Connection { get; } = connection;
         public IChannel Channel { get; } = channel;
         public AsyncEventingBasicConsumer Consumer { get; } = consumer;
+        public string QueueName { get => _queueName; set => _queueName = value; }
         public bool IsConnectionRecovering { get => _isConnectionRecovering; set => _isConnectionRecovering = value; }
         public bool IsHealthy => Channel.IsOpen && Consumer.IsRunning;
     }
