@@ -76,6 +76,8 @@ The `rabbitmq_delayed_message_exchange` plugin is [archived and no longer mainta
 - On RabbitMQ < 4.3: The plugin still works but logs a deprecation warning at startup.
 - On RabbitMQ >= 4.3: Delayed messages use the in-memory fallback automatically. Be aware that these are not durable across process restarts.
 - For durable delayed delivery on RabbitMQ 4.3+, consider implementing TTL + Dead-Letter Exchange patterns or using an external scheduler.
+- `UseDelayedRetries()` (RabbitMQ 4.3+ quorum queues) is a different feature: it adds a back-off before a *failed* message is redelivered. It does not delay messages at publish time, so it does not replace `DeliveryDelay`.
+- The deprecation warning is logged once per message bus instance, when the plugin is first detected.
 
 ### RabbitMQ 4.3 Feature Support
 
