@@ -24,7 +24,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private static readonly Version _delayedExchangePluginIncompatibleVersion = new(4, 3);
     private static readonly Version _globalQosRemovedVersion = new(4, 3);
 
+    private static readonly TimeSpan _maxResubscribeDelay = TimeSpan.FromSeconds(30);
+
     private readonly AsyncLock _lock = new();
+    private readonly AsyncLock _subscriberLock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
     private readonly ConnectionFactory _factory;
     private readonly List<AmqpTcpEndpoint> _endpoints;
@@ -38,6 +41,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private readonly bool _isQuorumQueue;
     private volatile bool _isPublisherBlocked;
     private volatile string? _publisherBlockedReason;
+    private volatile bool _isSubscriberConnectionRecovering;
+    private int _isResubscribing;
 
     public RabbitMQMessageBus(RabbitMQMessageBusOptions options) : base(options)
     {
@@ -98,16 +103,25 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         await EnsureTopicCreatedAsync(cancellationToken).AnyContext();
 
-        using (await _lock.LockAsync(cancellationToken).AnyContext())
+        using (await _subscriberLock.LockAsync(cancellationToken).AnyContext())
         {
             if (_subscriberChannel is not null)
                 return;
 
-            _subscriberConnection = await CreateConnectionAsync().AnyContext();
+            await SetUpSubscriptionAsync(cancellationToken).AnyContext();
+        }
+    }
+
+    private async Task SetUpSubscriptionAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _subscriberConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
             DetectServerVersion(_subscriberConnection);
             RegisterSubscriberConnectionEventHandlers();
 
             _subscriberChannel = await _subscriberConnection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
+            _subscriberChannel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
 
             // If InitPublisher is called first, then we will never come in this if-clause.
             var delayedExchangeResult = await CreateDelayedExchangeAsync(_subscriberChannel).AnyContext();
@@ -117,15 +131,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             }
             else if (delayedExchangeResult is false)
             {
-                await _subscriberChannel.DisposeAsync().AnyContext();
-                UnregisterSubscriberConnectionEventHandlers();
-                await _subscriberConnection.DisposeAsync().AnyContext();
+                await CloseSubscriberConnectionCoreAsync().AnyContext();
 
-                _subscriberConnection = await CreateConnectionAsync().AnyContext();
+                _subscriberConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
                 DetectServerVersion(_subscriberConnection);
                 RegisterSubscriberConnectionEventHandlers();
 
                 _subscriberChannel = await _subscriberConnection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
+                _subscriberChannel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
                 await CreateRegularExchangeAsync(_subscriberChannel).AnyContext();
             }
 
@@ -167,6 +180,88 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             await _subscriberChannel.BasicConsumeAsync(queueName, _options.AcknowledgementStrategy == AcknowledgementStrategy.FireAndForget, _consumer, cancellationToken: cancellationToken).AnyContext();
             _logger.LogTrace("The unique channel number for the subscriber is : {ChannelNumber}", _subscriberChannel.ChannelNumber);
         }
+        catch
+        {
+            await CloseSubscriberConnectionCoreAsync().AnyContext();
+            throw;
+        }
+    }
+
+    private void ScheduleResubscribe()
+    {
+        if (IsDisposed || _subscribers.IsEmpty || Interlocked.Exchange(ref _isResubscribing, 1) == 1)
+            return;
+
+        _ = Task.Run(ResubscribeAsync);
+    }
+
+    private bool IsSubscriberHealthy => _subscriberChannel is { IsOpen: true } && _consumer is { IsRunning: true };
+
+    private async Task ResubscribeAsync()
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var delay = _options.NetworkRecoveryInterval ?? TimeSpan.FromSeconds(5);
+        int attempt = 0;
+
+        try
+        {
+            while (!IsDisposed && !_subscribers.IsEmpty)
+            {
+                // Give an in-progress connection recovery time to finish and report a healthy consumer.
+                await Task.Delay(TimeSpan.FromSeconds(1), DisposedCancellationToken).AnyContext();
+
+                if (IsSubscriberHealthy)
+                    break;
+
+                if (!_isSubscriberConnectionRecovering)
+                {
+                    attempt++;
+                    _logger.LogDebug("Resubscribe attempt {Attempt}", attempt);
+                    try
+                    {
+                        using (await _subscriberLock.LockAsync(DisposedCancellationToken).AnyContext())
+                        {
+                            if (IsDisposed || _subscribers.IsEmpty)
+                                break;
+
+                            // A stale connection can block new topology operations while a long-running handler drains,
+                            // so the replacement gets its own connection and the stale one is released in the background.
+                            var staleConnection = DetachSubscriberConnection();
+                            try
+                            {
+                                await SetUpSubscriptionAsync(DisposedCancellationToken).AnyContext();
+                            }
+                            finally
+                            {
+                                if (staleConnection is not null)
+                                    _ = DisposeStaleConnectionAsync(staleConnection);
+                            }
+                        }
+
+                        _logger.LogInformation("Resubscribed after {Attempts} attempt(s) in {Elapsed:g}", attempt, stopwatch.Elapsed);
+                        break;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        var level = stopwatch.Elapsed > TimeSpan.FromMinutes(1) ? LogLevel.Error : LogLevel.Warning;
+                        _logger.Log(level, ex, "Unable to resubscribe (attempt {Attempt}); retrying in about {Delay:g}", attempt, delay);
+                    }
+                }
+
+                await Task.Delay(delay * (0.5 + Random.Shared.NextDouble() * 0.5), DisposedCancellationToken).AnyContext();
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, Math.Max(_maxResubscribeDelay.Ticks, delay.Ticks)));
+            }
+        }
+        catch (OperationCanceledException) when (IsDisposed)
+        {
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isResubscribing, 0);
+        }
+
+        if (!IsDisposed && !_subscribers.IsEmpty && !IsSubscriberHealthy && !_isSubscriberConnectionRecovering)
+            ScheduleResubscribe();
     }
 
     private Task OnSubscriberConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)
@@ -189,6 +284,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private Task OnSubscriberConnectionOnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
     {
+        if (e.Initiator != ShutdownInitiator.Application && !IsDisposed)
+            _isSubscriberConnectionRecovering = true;
+
         _logger.LogInformation(e.Exception, "Subscriber shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
         return Task.CompletedTask;
     }
@@ -207,7 +305,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private Task OnSubscriberConnectionOnRecoverySucceededAsync(object sender, AsyncEventArgs e)
     {
+        _isSubscriberConnectionRecovering = false;
         _logger.LogInformation("Subscriber connection recovery succeeded");
+
+        if (!IsSubscriberHealthy)
+            ScheduleResubscribe();
+
         return Task.CompletedTask;
     }
 
@@ -217,9 +320,26 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
+    private Task OnConsumerUnregisteredAsync(object sender, ConsumerEventArgs e)
+    {
+        _logger.LogWarning("Consumer was cancelled by the broker ({ConsumerTags}); resubscribing", String.Join(",", e.ConsumerTags));
+        ScheduleResubscribe();
+        return Task.CompletedTask;
+    }
+
+    private Task OnSubscriberChannelShutdownAsync(object sender, ShutdownEventArgs e)
+    {
+        if (e.Initiator == ShutdownInitiator.Application || _isSubscriberConnectionRecovering || _subscriberConnection is not { IsOpen: true })
+            return Task.CompletedTask;
+
+        _logger.LogWarning("Subscriber channel was closed by the broker ({ReplyCode} {ReplyText}); resubscribing", e.ReplyCode, e.ReplyText);
+        ScheduleResubscribe();
+        return Task.CompletedTask;
+    }
+
     private async Task OnMessageAsync(object sender, BasicDeliverEventArgs envelope)
     {
-        if (_subscriberChannel is not { } subscriberChannel)
+        if (sender is not AsyncEventingBasicConsumer { Channel: { } subscriberChannel })
         {
             _logger.LogDebug("Ignoring message because subscriber channel is not available ({MessageId})",
                 envelope.BasicProperties?.MessageId);
@@ -235,7 +355,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_subscribers.IsEmpty)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
-            if (_options.AcknowledgementStrategy == AcknowledgementStrategy.Automatic)
+            if (CanSettle(subscriberChannel, envelope))
                 await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
 
             return;
@@ -246,36 +366,42 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             var message = ConvertToMessage(envelope);
             await SendMessageToSubscribersAsync(message).AnyContext();
 
-            if (_options.AcknowledgementStrategy == AcknowledgementStrategy.Automatic)
+            if (CanSettle(subscriberChannel, envelope))
                 await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
         }
         catch (OperationCanceledException)
         {
-            if (_options.AcknowledgementStrategy == AcknowledgementStrategy.Automatic)
+            if (CanSettle(subscriberChannel, envelope))
                 await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
         }
         catch (MessageBusException)
         {
             // SendMessageToSubscribersAsync already logged the error
-            if (_options.AcknowledgementStrategy == AcknowledgementStrategy.Automatic)
-                await HandleDeliveryLimitsAsync(envelope).AnyContext();
+            if (CanSettle(subscriberChannel, envelope))
+                await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error handling message ({MessageId}): {Message}", envelope.BasicProperties.MessageId, ex.Message);
-            if (_options.AcknowledgementStrategy == AcknowledgementStrategy.Automatic)
-                await HandleDeliveryLimitsAsync(envelope).AnyContext();
+            if (CanSettle(subscriberChannel, envelope))
+                await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
         }
     }
 
-    private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope)
+    private bool CanSettle(IChannel channel, BasicDeliverEventArgs envelope)
     {
-        if (_subscriberChannel is not { } subscriberChannel)
-        {
-            _logger.LogWarning("Subscriber channel is not available; skipping delivery limit handling for message ({MessageId})", envelope.BasicProperties.MessageId);
-            return;
-        }
+        if (_options.AcknowledgementStrategy != AcknowledgementStrategy.Automatic)
+            return false;
 
+        if (channel.IsOpen)
+            return true;
+
+        _logger.LogDebug("Subscriber channel closed before message ({MessageId}) could be settled; the broker will redeliver it", envelope.BasicProperties.MessageId);
+        return false;
+    }
+
+    private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
+    {
         // Rule 1: If the limit is negative, reject regardless of queue type
         if (_options.DeliveryLimit < 0)
         {
@@ -333,19 +459,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         else
         {
-            await RepublishMessageWithIncrementedDeliveryCountAsync(envelope, retryCount).AnyContext();
+            await RepublishMessageWithIncrementedDeliveryCountAsync(envelope, subscriberChannel, retryCount).AnyContext();
         }
     }
 
-    private async Task RepublishMessageWithIncrementedDeliveryCountAsync(BasicDeliverEventArgs envelope, long currentRetryCount)
+    private async Task RepublishMessageWithIncrementedDeliveryCountAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel, long currentRetryCount)
     {
-        if (_subscriberChannel is not { } subscriberChannel)
-        {
-            _logger.LogWarning("Skipping republish for message ({MessageId}) because the subscriber channel is unavailable; leaving message unacknowledged for broker redelivery",
-                envelope.BasicProperties.MessageId);
-            return;
-        }
-
         string? originalMessageId = GetOriginalMessageIdFromHeader(envelope);
         var properties = new BasicProperties(envelope.BasicProperties)
         {
@@ -656,9 +775,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _logger.LogDebug("Done publishing type {MessageType} {MessageId}", messageType, basicProperties.MessageId);
     }
 
-    private Task<IConnection> CreateConnectionAsync()
+    private Task<IConnection> CreateConnectionAsync(CancellationToken cancellationToken = default)
     {
-        return _factory.CreateConnectionAsync(_endpoints);
+        return _factory.CreateConnectionAsync(_endpoints, cancellationToken);
     }
 
     private Task<IChannel> CreatePublisherChannelAsync(CancellationToken cancellationToken)
@@ -873,29 +992,55 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_subscriberConnection is null)
             return;
 
-        using (await _lock.LockAsync(cancellationToken).AnyContext())
+        using (await _subscriberLock.LockAsync(cancellationToken).AnyContext())
         {
             _logger.LogTrace("CloseSubscriberConnectionAsync");
 
-            if (_consumer is not null)
-            {
-                UnregisterConsumerEventHandlers();
-                _consumer = null;
-            }
-
-            if (_subscriberChannel is not null)
-            {
-                await _subscriberChannel.DisposeAsync().AnyContext();
-                _subscriberChannel = null;
-            }
-
-            if (_subscriberConnection is not null)
-            {
-                UnregisterSubscriberConnectionEventHandlers();
-                await _subscriberConnection.DisposeAsync().AnyContext();
-                _subscriberConnection = null;
-            }
+            await CloseSubscriberConnectionCoreAsync().AnyContext();
         }
+    }
+
+    private IConnection? DetachSubscriberConnection()
+    {
+        if (_consumer is not null)
+        {
+            UnregisterConsumerEventHandlers();
+            _consumer = null;
+        }
+
+        if (_subscriberChannel is { } channel)
+        {
+            channel.ChannelShutdownAsync -= OnSubscriberChannelShutdownAsync;
+            _subscriberChannel = null;
+        }
+
+        var connection = _subscriberConnection;
+        if (connection is not null)
+        {
+            UnregisterSubscriberConnectionEventHandlers();
+            _subscriberConnection = null;
+        }
+
+        _isSubscriberConnectionRecovering = false;
+        return connection;
+    }
+
+    private async Task DisposeStaleConnectionAsync(IConnection connection)
+    {
+        try
+        {
+            await connection.DisposeAsync().AnyContext();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogDebug(ex, "Unable to close the stale subscriber connection");
+        }
+    }
+
+    private async Task CloseSubscriberConnectionCoreAsync()
+    {
+        if (DetachSubscriberConnection() is { } connection)
+            await connection.DisposeAsync().AnyContext();
     }
 
     private static string SanitizeUri(Uri uri)
@@ -970,6 +1115,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _consumer.ReceivedAsync += OnMessageAsync;
         _consumer.ShutdownAsync += OnConsumerShutdownAsync;
+        _consumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
     }
 
     private void UnregisterConsumerEventHandlers()
@@ -979,6 +1125,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _consumer.ReceivedAsync -= OnMessageAsync;
         _consumer.ShutdownAsync -= OnConsumerShutdownAsync;
+        _consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
     }
 
     /// <summary>

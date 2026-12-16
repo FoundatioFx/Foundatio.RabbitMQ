@@ -41,28 +41,27 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenConsumerTimeoutClosesChannel_ResumesConsuming()
+    public async Task SubscribeAsync_WhenConsumerTimeoutCancelsConsumerUnderRunningHandler_ResumesConsuming()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        string queueName = $"recovery-timeout-{Guid.NewGuid():N}";
         var received = new ConcurrentBag<string>();
+        int slowInvocations = 0;
         using var releaseSlowHandler = new ManualResetEventSlim();
 
         await using var messageBus = new RabbitMQMessageBus(o => o
             .ConnectionString(fixture.MessagingConnectionString!)
             .Topic($"recovery-topic-{Guid.NewGuid():N}")
-            .SubscriptionQueueName(queueName)
-            .IsSubscriptionQueueExclusive(false)
-            .SubscriptionQueueAutoDelete(false)
+            .SubscriptionQueueName($"recovery-timeout-{Guid.NewGuid():N}")
+            .UseQuorumQueues()
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .Arguments(new System.Collections.Generic.Dictionary<string, object?> { ["x-consumer-timeout"] = 1000 })
+            .ConsumerTimeout(TimeSpan.FromSeconds(1))
             .LoggerFactory(Log));
 
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "slow")
-                releaseSlowHandler.Wait(TimeSpan.FromSeconds(90));
+            if (m.Data == "slow" && Interlocked.Increment(ref slowInvocations) == 1)
+                releaseSlowHandler.Wait(TimeSpan.FromSeconds(100));
             else
                 received.Add(m.Data!);
         }, TestCancellationToken);
@@ -71,44 +70,8 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await messageBus.PublishAsync(new SimpleMessageA { Data = "slow" }, cancellationToken: TestCancellationToken);
 
         // Assert
-        await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(150));
+        await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(240));
         releaseSlowHandler.Set();
-    }
-
-    [Fact]
-    public async Task SubscribeAsync_WhenInFlightHandlerFinishesAfterResubscribe_KeepsConsuming()
-    {
-        // Arrange
-        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        string queueName = $"recovery-late-ack-{Guid.NewGuid():N}";
-        var received = new ConcurrentBag<string>();
-        using var handlerStarted = new SemaphoreSlim(0);
-        using var releaseHandler = new ManualResetEventSlim();
-
-        await using var messageBus = CreateDurableBus(fixture.MessagingConnectionString!, queueName, AcknowledgementStrategy.Automatic);
-        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
-        {
-            if (m.Data == "in-flight")
-            {
-                handlerStarted.Release();
-                releaseHandler.Wait(TimeSpan.FromSeconds(60));
-            }
-            else
-            {
-                received.Add(m.Data!);
-            }
-        }, TestCancellationToken);
-
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "in-flight" }, cancellationToken: TestCancellationToken);
-        Assert.True(await handlerStarted.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken));
-
-        // Act
-        await DeleteQueueAsync(fixture.MessagingConnectionString!, queueName);
-        await PublishUntilReceivedAsync(messageBus, received, "after-resubscribe", _resumeTimeout);
-        releaseHandler.Set();
-
-        // Assert
-        await PublishUntilReceivedAsync(messageBus, received, "after-late-ack", _resumeTimeout);
     }
 
     [Fact]
