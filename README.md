@@ -116,6 +116,8 @@ With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retr
 - **Quorum queues:** the message is rejected back to the queue and the broker redelivers it.
 - **Classic queues:** the message is republished with an `x-delivery-count` header **directly to the failing subscriber's queue**, through the default exchange, so other subscribers of the same topic never see the retry. This requires the connection's user to have write permission on `amq.default` in the virtual host; without it the broker closes the channel with a 403.
 
+If a classic retry cannot be republished (for example while the publisher connection is recovering), the original message is returned to the queue instead of being acknowledged, so it is not lost. Delivery is at-least-once: handlers can see a message more than once.
+
 When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` (or a vhost policy) and drops it when none is configured. Configure a dead-letter exchange for every queue whose messages must not be lost.
 
 The retry count is enforced by this library. `UseQuorumQueues()` does not set the broker's `x-delivery-limit`, so RabbitMQ's own limit (20 since 4.0) acts as a safety net for redeliveries that are not handler failures, such as a dropped connection or a stale consumer. Those redeliveries also count toward the broker's limit. Calling `DeliveryLimit(n)` additionally sets `x-delivery-limit` on the queue. A queue created by an earlier version already carries `x-delivery-limit=2`; the bus keeps consuming from it and logs a warning, and the old limit stays until the queue is deleted or recreated.
