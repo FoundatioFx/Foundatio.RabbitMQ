@@ -43,6 +43,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private volatile string? _publisherBlockedReason;
     private volatile bool _isSubscriberConnectionRecovering;
     private int _isResubscribing;
+    private volatile string? _subscriptionQueueName;
 
     public RabbitMQMessageBus(RabbitMQMessageBusOptions options) : base(options)
     {
@@ -143,6 +144,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             }
 
             string queueName = await CreateQueueAsync(_subscriberChannel).AnyContext();
+            _subscriptionQueueName = queueName;
 
             // Set QoS (Quality of Service) settings for the consumer
             if (_options.PrefetchCount > 0 || _options.PrefetchSize > 0)
@@ -310,6 +312,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         if (!IsSubscriberHealthy)
             ScheduleResubscribe();
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnSubscriberQueueNameChangedAfterRecoveryAsync(object sender, QueueNameChangedAfterRecoveryEventArgs e)
+    {
+        if (String.Equals(_subscriptionQueueName, e.NameBefore, StringComparison.Ordinal))
+            _subscriptionQueueName = e.NameAfter;
 
         return Task.CompletedTask;
     }
@@ -484,8 +494,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         try
         {
+            // Publishing to the topic exchange would deliver the retry to every subscriber queue, so send it
+            // straight to this subscriber's queue through the default exchange.
             await EnsureTopicCreatedAsync(envelope.CancellationToken).AnyContext();
-            await PublishMessageAsync(envelope.Exchange, envelope.RoutingKey, envelope.Body, properties, envelope.CancellationToken).AnyContext();
+            await PublishMessageAsync(String.Empty, _subscriptionQueueName ?? throw new MessageBusException("The subscription queue name is not known."), envelope.Body, properties, envelope.CancellationToken).AnyContext();
             await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
 
             _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
@@ -1131,6 +1143,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _subscriberConnection.ConnectionUnblockedAsync += OnSubscriberConnectionOnConnectionUnblockedAsync;
         _subscriberConnection.RecoveringConsumerAsync += OnSubscriberConnectionOnRecoveringConsumerAsync;
         _subscriberConnection.RecoverySucceededAsync += OnSubscriberConnectionOnRecoverySucceededAsync;
+        _subscriberConnection.QueueNameChangedAfterRecoveryAsync += OnSubscriberQueueNameChangedAfterRecoveryAsync;
     }
 
     private void UnregisterSubscriberConnectionEventHandlers()
@@ -1145,6 +1158,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _subscriberConnection.ConnectionUnblockedAsync -= OnSubscriberConnectionOnConnectionUnblockedAsync;
         _subscriberConnection.RecoveringConsumerAsync -= OnSubscriberConnectionOnRecoveringConsumerAsync;
         _subscriberConnection.RecoverySucceededAsync -= OnSubscriberConnectionOnRecoverySucceededAsync;
+        _subscriberConnection.QueueNameChangedAfterRecoveryAsync -= OnSubscriberQueueNameChangedAfterRecoveryAsync;
     }
 
     private void RegisterConsumerEventHandlers()

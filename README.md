@@ -109,6 +109,13 @@ What to expect:
 - If the broker closes the publisher channel while the connection stays open (for example after its exchange is deleted), the next publish recreates the channel and redeclares the exchange.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
+### Retries and Dead-Lettering
+
+With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retried up to `DeliveryLimit` times (default 2):
+
+- **Quorum queues:** the message is rejected back to the queue and the broker redelivers it.
+- **Classic queues:** the message is republished with an `x-delivery-count` header **directly to the failing subscriber's queue**, through the default exchange, so other subscribers of the same topic never see the retry. This requires the connection's user to have write permission on `amq.default` in the virtual host; without it the broker closes the channel with a 403.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
