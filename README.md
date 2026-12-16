@@ -97,7 +97,7 @@ This library uses the `RabbitMQ.Client` package (AMQP 0.9.1). To use AMQP 1.0 fe
 
 ### OpenTelemetry
 
-Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
+Foundatio automatically propagates W3C trace context (`traceparent`, `tracestate` and `baggage`) through message headers. On publish, Foundatio starts a producer span and writes its context into the headers, and the message's `CorrelationId` defaults to the trace id. On receive, Foundatio starts a consumer span that continues the publisher's trace and links back to it. A message that is retried keeps the trace context of the original publish. See [Distributed Tracing](https://foundatio.dev/guide/distributed-tracing).
 
 To collect Foundatio's application-level message spans, add the `"Foundatio"` source:
 
