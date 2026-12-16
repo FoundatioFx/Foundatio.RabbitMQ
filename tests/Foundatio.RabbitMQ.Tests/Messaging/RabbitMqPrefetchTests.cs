@@ -70,8 +70,12 @@ public class RabbitMqPrefetchTests(AspireFixture fixture, ITestOutputHelper outp
         while (unacknowledged + ready < messageCount || unacknowledged == 0)
         {
             var queue = await GetQueueAsync(queueName, timeout.Token);
-            unacknowledged = queue.GetProperty("messages_unacknowledged").GetInt32();
-            ready = queue.GetProperty("messages_ready").GetInt32();
+            if (queue.TryGetProperty("messages_unacknowledged", out var unacknowledgedValue) && queue.TryGetProperty("messages_ready", out var readyValue))
+            {
+                unacknowledged = unacknowledgedValue.GetInt32();
+                ready = readyValue.GetInt32();
+            }
+
             await Task.Delay(TimeSpan.FromMilliseconds(250), timeout.Token);
         }
 

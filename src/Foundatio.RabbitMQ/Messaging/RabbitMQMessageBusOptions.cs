@@ -55,10 +55,14 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
 
     /// <summary>
     /// Consumer prefetch count. Limits the number of unacknowledged messages a consumer can have.
-    /// Set to 0 (default) which will prefetch all available messages (unbounded).
-    /// Recommended values: 5-50 for most scenarios, higher for fast processing, lower for slow/heavy processing or large message sizes.
+    /// Defaults to the larger of twice the processor count and 16 so a consumer cannot buffer an unbounded
+    /// number of deliveries, which RabbitMQ advises against. Set to 0 for unlimited prefetch.
+    /// RabbitMQ applies prefetch to consumers that acknowledge messages (<see cref="AcknowledgementStrategy.Automatic"/>);
+    /// it has no effect with <see cref="AcknowledgementStrategy.FireAndForget"/>.
+    /// Recommended values: 100-300 for most scenarios, lower for slow/heavy processing or large message sizes.
+    /// See: https://www.rabbitmq.com/docs/confirms#channel-qos-prefetch
     /// </summary>
-    public ushort PrefetchCount { get; set; }
+    public ushort PrefetchCount { get; set; } = (ushort)Math.Max(Environment.ProcessorCount * 2, 16);
 
     /// <summary>
     /// Consumer prefetch size in bytes. Limits the total size of unacknowledged messages a consumer can have.
