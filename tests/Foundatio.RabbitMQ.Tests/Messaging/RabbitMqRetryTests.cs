@@ -97,6 +97,40 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.Contains("exhaust-me", System.Text.Encoding.UTF8.GetString(deadLettered.Body.Span));
     }
 
+    [Fact]
+    public async Task SubscribeAsync_WhenRetryCannotBeRepublished_RedeliversInsteadOfLosingMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int invocations = 0;
+        var succeeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"retry-topic-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .PublishRecoveryTimeout(TimeSpan.Zero)
+            .LoggerFactory(Log));
+
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            if (Interlocked.Increment(ref invocations) == 1)
+            {
+                messageBus.SimulatePublisherConnectionLost();
+                throw new InvalidOperationException("Simulated handler failure");
+            }
+
+            succeeded.TrySetResult();
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "do-not-lose-me" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        await succeeded.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
+        Assert.Equal(2, Volatile.Read(ref invocations));
+    }
+
     private RabbitMQMessageBus CreateClassicBus(string topic)
     {
         return new RabbitMQMessageBus(o => o
