@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Concurrent;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.AsyncEx;
@@ -8,6 +7,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
 using Foundatio.Tests.Messaging;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -286,6 +286,8 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     public async Task PublishAsync_WithPriority_DeliversHighPriorityFirst()
     {
         Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+        var brokerVersion = await GetBrokerVersionAsync();
+        Assert.SkipWhen(brokerVersion < new Version(4, 3), "Strict quorum queue priority ordering requires RabbitMQ 4.3+");
 
         // Arrange
         string topic = $"test_topic_priority_{DateTime.UtcNow.Ticks}";
@@ -298,8 +300,32 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
             .UseQuorumQueues()
             .UseMessagePriority()
             .PrefetchCount(1)
+            .PublisherConfirmsEnabled()
             .LoggerFactory(Log));
 
+        var received = new ConcurrentQueue<string>();
+        var warmupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWarmup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var countdownEvent = new AsyncCountdownEvent(3);
+
+        await publisher.SubscribeAsync<SimpleMessageA>(async msg =>
+        {
+            if (msg.Data == "warmup")
+            {
+                warmupStarted.TrySetResult();
+                await releaseWarmup.Task;
+                return;
+            }
+
+            received.Enqueue(msg.Data!);
+            countdownEvent.Signal();
+        }, TestCancellationToken);
+
+        // Hold the only prefetch slot so the broker has to order the queued messages.
+        await publisher.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+        await warmupStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Act
         await publisher.PublishAsync(new SimpleMessageA { Data = "low" },
             new MessageOptions { Properties = { ["Priority"] = "1" } }, TestCancellationToken);
         await publisher.PublishAsync(new SimpleMessageA { Data = "high" },
@@ -307,18 +333,7 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
         await publisher.PublishAsync(new SimpleMessageA { Data = "medium" },
             new MessageOptions { Properties = { ["Priority"] = "5" } }, TestCancellationToken);
 
-        await Task.Delay(TimeSpan.FromMilliseconds(500), TestCancellationToken);
-
-        var received = new ConcurrentQueue<string>();
-        var countdownEvent = new AsyncCountdownEvent(3);
-
-        // Act
-        await publisher.SubscribeAsync<SimpleMessageA>(msg =>
-        {
-            received.Enqueue(msg.Data!);
-            countdownEvent.Signal();
-        }, TestCancellationToken);
-
+        releaseWarmup.SetResult();
         await countdownEvent.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Assert
@@ -394,5 +409,12 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
         Assert.Equal(0, countdownEvent.CurrentCount);
 
         await messageBus2.DisposeAsync();
+    }
+
+    private async Task<Version?> GetBrokerVersionAsync()
+    {
+        var factory = new ConnectionFactory { Uri = new Uri(ConnectionString) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        return RabbitMQMessageBus.ParseServerVersion(connection.ServerProperties);
     }
 }

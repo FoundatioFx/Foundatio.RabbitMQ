@@ -817,7 +817,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_options.SingleActiveConsumer)
             arguments["x-single-active-consumer"] = true;
 
-        if (_options.MaxPriority.HasValue)
+        // Quorum queues always support priorities; brokers before 4.3 reject the argument on them.
+        if (_options.MaxPriority.HasValue && !_isQuorumQueue)
             arguments["x-max-priority"] = (int)_options.MaxPriority.Value;
 
         if (_options.DelayedRetryType.HasValue)
