@@ -1,8 +1,11 @@
 using System;
 using System.Threading;
+using System.Collections.Concurrent;
+using System.Linq;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -178,5 +181,58 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
 
         var ex = await Assert.ThrowsAsync<MessageBusException>(() => publishTask);
         Assert.Contains("connection recovery did not complete within", ex.Message);
+    }
+
+    [Fact]
+    public async Task PublishAsync_AfterBrokerClosesPublisherChannel_RecreatesChannelAndDelivers()
+    {
+        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        string topic = $"resilience-topic-{Guid.NewGuid():N}";
+        await using var publisher = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic(topic)
+            .PublisherConfirmsEnabled()
+            .LoggerFactory(Log));
+
+        await publisher.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+
+        // Act
+        var factory = new ConnectionFactory { Uri = new Uri(ConnectionString) };
+        await using (var connection = await factory.CreateConnectionAsync(TestCancellationToken))
+        await using (var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken))
+            await channel.ExchangeDeleteAsync(topic, cancellationToken: TestCancellationToken);
+
+        using var recoveryCts = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        recoveryCts.CancelAfter(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            try
+            {
+                await publisher.PublishAsync(new SimpleMessageA { Data = "after-channel-close" }, cancellationToken: recoveryCts.Token);
+                break;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250), recoveryCts.Token);
+            }
+        }
+
+        // Assert
+        var received = new ConcurrentBag<string>();
+        await using var subscriber = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic(topic)
+            .LoggerFactory(Log));
+        await subscriber.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+
+        using var deliveryCts = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        deliveryCts.CancelAfter(TimeSpan.FromSeconds(30));
+        while (!received.Contains("after-subscribe"))
+        {
+            await publisher.PublishAsync(new SimpleMessageA { Data = "after-subscribe" }, cancellationToken: deliveryCts.Token);
+            await Task.Delay(TimeSpan.FromMilliseconds(250), deliveryCts.Token);
+        }
     }
 }
