@@ -128,7 +128,7 @@ The retry count is enforced by this library. `UseQuorumQueues()` does not set th
 | --- | --- |
 | Queue type | Use quorum queues (`UseQuorumQueues()`) for durable subscribers on a cluster. A classic queue lives on one node and is unavailable while that node restarts. |
 | Acknowledgements | `FireAndForget` (default) is at-most-once: messages already delivered are lost if the process or connection dies. Use `Automatic` when messages must not be lost, and make handlers idempotent. |
-| Prefetch | Set `PrefetchCount` (100-300 is a good starting range) so a consumer cannot buffer an unbounded number of unacknowledged messages. RabbitMQ applies it to `Automatic` acknowledgements only. |
+| Prefetch | `PrefetchCount` defaults to the larger of twice the processor count and 16, so a consumer never buffers an unbounded number of unacknowledged messages. RabbitMQ recommends 100-300 for most workloads; `0` means unlimited. It applies to `Automatic` acknowledgements only. |
 | Dead-lettering | Configure `DeadLetterExchange(...)` or a vhost policy so exhausted messages are kept. Without one they are dropped. |
 | Publishing | `PublisherConfirmsEnabled()` waits for the broker to confirm each publish. `PublishRecoveryTimeout` controls how long publishes wait for a dropped connection to recover. |
 | Detecting dead connections | Keep heartbeats enabled (`RequestedHeartbeat`, 60 seconds by default); lower values detect failures faster. |
