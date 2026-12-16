@@ -118,6 +118,11 @@ With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retr
 
 When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` (or a vhost policy) and drops it when none is configured. Configure a dead-letter exchange for every queue whose messages must not be lost. A classic retry is published with the queue name as its routing key, so if the dead-letter exchange routes by key, pass the key to use as the second argument of `DeadLetterExchange(...)`.
 
+This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues also have a limit in the broker (20 since RabbitMQ 4.0), which covers redeliveries that don't come from a failing handler, such as dropped connections. `UseQuorumQueues()` leaves the broker's limit alone; calling `DeliveryLimit(n)` also sets it to `n`.
+
+- Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
+- Earlier versions always set the broker's limit to 2. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
