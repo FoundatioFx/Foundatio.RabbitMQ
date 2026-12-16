@@ -7,3 +7,4 @@ jobs:
     secrets: inherit
     with:
       new-test-runner: true
+      compose-command: docker build -t foundatiorabbitmq-rabbitmq-delayed:latest build
