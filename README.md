@@ -106,6 +106,7 @@ What to expect:
 - Look for the warnings `Consumer was cancelled by the broker` or `Subscriber channel was closed by the broker`, followed by `Resubscribed after N attempt(s)`. Repeated `Unable to resubscribe` warnings, which become errors after one minute, mean the broker cannot be reached or the queue cannot be declared.
 - With `AcknowledgementStrategy.Automatic`, a message that was still being handled when the channel was lost is redelivered by the broker, so handlers should be idempotent. With the default `FireAndForget`, messages already delivered to the client are lost.
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
+- If the broker closes the publisher channel while the connection stays open (for example after its exchange is deleted), the next publish recreates the channel and redeclares the exchange.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
 ### OpenTelemetry
