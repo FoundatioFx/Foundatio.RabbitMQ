@@ -123,6 +123,20 @@ This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues al
 - Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
 - Earlier versions always set the broker's limit to 2. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
 
+### Production Checklist
+
+| Area | Recommendation |
+| --- | --- |
+| Queue type | Use quorum queues (`UseQuorumQueues()`) for durable subscribers on a cluster. A classic queue lives on one node and is unavailable while that node restarts. |
+| Acknowledgements | `FireAndForget` (default) is at-most-once: messages already delivered are lost if the process or connection dies. Use `Automatic` when messages must not be lost, and make handlers idempotent. |
+| Prefetch | Set `PrefetchCount` (100-300 is a good starting range) so a consumer cannot buffer an unbounded number of unacknowledged messages. RabbitMQ applies it to `Automatic` acknowledgements only. |
+| Dead-lettering | Configure `DeadLetterExchange(...)` or a vhost policy so exhausted messages are kept. Without one they are dropped. |
+| Publishing | `PublisherConfirmsEnabled()` waits for the broker to confirm each publish. `PublishRecoveryTimeout` controls how long publishes wait for a dropped connection to recover. |
+| Detecting dead connections | Keep heartbeats enabled (`RequestedHeartbeat`, 60 seconds by default); lower values detect failures faster. |
+| Long-running handlers | A handler that runs longer than the broker's acknowledgement timeout (30 minutes by default) loses its channel. Keep handlers short or raise `consumer_timeout`; the bus recovers, but the message is redelivered. |
+| Permissions | Classic retries need write permission on `amq.default` (see Retries and Dead-Lettering). |
+| Rolling upgrades | Expect warnings about cancelled consumers and recovered connections during broker restarts, followed by `Resubscribed`. Alert on repeated `Unable to resubscribe` errors. |
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
