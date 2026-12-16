@@ -116,6 +116,8 @@ With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retr
 - **Quorum queues:** the message is rejected back to the queue and the broker redelivers it.
 - **Classic queues:** the message is republished with an `x-delivery-count` header **directly to the failing subscriber's queue**, through the default exchange, so other subscribers of the same topic never see the retry. This requires the connection's user to have write permission on `amq.default` in the virtual host; without it the broker closes the channel with a 403.
 
+When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` (or a vhost policy) and drops it when none is configured. Configure a dead-letter exchange for every queue whose messages must not be lost.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
