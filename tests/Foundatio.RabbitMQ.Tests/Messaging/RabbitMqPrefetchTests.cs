@@ -1,15 +1,10 @@
 using System;
-using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Net.Http.Json;
-using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Aspire.Hosting.Testing;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -28,67 +23,56 @@ public class RabbitMqPrefetchTests(AspireFixture fixture, ITestOutputHelper outp
         Assert.Equal((ushort)Math.Max(Environment.ProcessorCount * 2, 16), options.PrefetchCount);
     }
 
-    [Fact]
-    public void PrefetchCount_WhenSetToZero_IsUnbounded()
-    {
-        // Act
-        var options = new RabbitMQMessageBusOptionsBuilder().PrefetchCount(0).Build();
-
-        // Assert
-        Assert.Equal((ushort)0, options.PrefetchCount);
-    }
-
-    [Fact]
-    public async Task SubscribeAsync_WhenPrefetchIsNotConfigured_LimitsUnacknowledgedDeliveries()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WithBlockedHandler_BuffersOnlyThePrefetchWindow(bool useUnlimitedPrefetch)
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        const uint readyWhenBounded = 50;
+        uint messageCount = new RabbitMQMessageBusOptions().PrefetchCount + readyWhenBounded;
+        uint expectedReady = useUnlimitedPrefetch ? 0 : readyWhenBounded;
         string queueName = $"prefetch-{Guid.NewGuid():N}";
-        int defaultPrefetch = new RabbitMQMessageBusOptions().PrefetchCount;
-        int messageCount = defaultPrefetch + 50;
-        using var releaseHandler = new ManualResetEventSlim();
+        var releaseHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        await using var messageBus = new RabbitMQMessageBus(o => o
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic($"prefetch-topic-{Guid.NewGuid():N}")
-            .SubscriptionQueueName(queueName)
-            .IsSubscriptionQueueExclusive(false)
-            .SubscriptionQueueAutoDelete(false)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .LoggerFactory(Log));
-        await messageBus.SubscribeAsync<SimpleMessageA>(_ => releaseHandler.Wait(TimeSpan.FromSeconds(60)), TestCancellationToken);
-
-        // Act
-        for (int index = 0; index < messageCount; index++)
-            await messageBus.PublishAsync(new SimpleMessageA { Data = index.ToString() }, cancellationToken: TestCancellationToken);
-
-        // Assert
-        int unacknowledged = 0;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        int ready = messageCount;
-        while (unacknowledged + ready < messageCount || unacknowledged == 0)
+        await using var messageBus = new RabbitMQMessageBus(o =>
         {
-            var queue = await GetQueueAsync(queueName, timeout.Token);
-            unacknowledged = queue.GetProperty("messages_unacknowledged").GetInt32();
-            ready = queue.GetProperty("messages_ready").GetInt32();
-            await Task.Delay(TimeSpan.FromMilliseconds(250), timeout.Token);
+            o.ConnectionString(fixture.MessagingConnectionString!)
+                .Topic($"prefetch-topic-{Guid.NewGuid():N}")
+                .SubscriptionQueueName(queueName)
+                .IsSubscriptionQueueExclusive(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .PublisherConfirmsEnabled()
+                .LoggerFactory(Log);
+
+            return useUnlimitedPrefetch ? o.PrefetchCount(0) : o;
+        });
+
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+
+        try
+        {
+            await messageBus.SubscribeAsync<SimpleMessageA>(_ => releaseHandler.Task, TestCancellationToken);
+
+            // Act
+            for (uint index = 0; index < messageCount; index++)
+                await messageBus.PublishAsync(new SimpleMessageA { Data = index.ToString() }, cancellationToken: TestCancellationToken);
+
+            // Assert
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            while (await channel.MessageCountAsync(queueName, timeout.Token) != expectedReady)
+                await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+
+            // An unbounded consumer passes through the expected count while it drains the queue, so check that it holds.
+            await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
+            Assert.Equal(expectedReady, await channel.MessageCountAsync(queueName, TestCancellationToken));
         }
-
-        releaseHandler.Set();
-        Assert.InRange(unacknowledged, 1, defaultPrefetch);
-    }
-
-    private async Task<JsonElement> GetQueueAsync(string queueName, CancellationToken cancellationToken)
-    {
-        var connectionUri = new Uri(fixture.MessagingConnectionString!);
-        var management = fixture.App.GetEndpoint("messaging", "management");
-        string[] credentials = Uri.UnescapeDataString(connectionUri.UserInfo).Split(':', 2);
-
-        using var client = new HttpClient { BaseAddress = new Uri($"http://{management.Host}:{management.Port}") };
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
-            Convert.ToBase64String(Encoding.UTF8.GetBytes($"{credentials[0]}:{credentials[1]}")));
-
-        return await client.GetFromJsonAsync<JsonElement>($"/api/queues/%2F/{queueName}", cancellationToken);
+        finally
+        {
+            releaseHandler.TrySetResult();
+        }
     }
 }
