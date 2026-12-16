@@ -143,7 +143,21 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 await CreateRegularExchangeAsync(_subscriberChannel).AnyContext();
             }
 
-            string queueName = await CreateQueueAsync(_subscriberChannel).AnyContext();
+            string queueName;
+            try
+            {
+                queueName = await CreateQueueAsync(_subscriberChannel).AnyContext();
+            }
+            catch (OperationInterruptedException ex) when (IsDeliveryLimitMismatch(ex))
+            {
+                _logger.LogWarning("The existing queue was declared with a different x-delivery-limit ({ReplyText}). Consuming from it as declared; delete the queue or set the delivery limit with DeliveryLimit() to match it", ex.ShutdownReason?.ReplyText);
+
+                _subscriberChannel.ChannelShutdownAsync -= OnSubscriberChannelShutdownAsync;
+                _subscriberChannel = await _subscriberConnection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
+                _subscriberChannel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
+                queueName = await BindExistingQueueAsync(_subscriberChannel).AnyContext();
+            }
+
             _subscriptionQueueName = queueName;
 
             // Set QoS (Quality of Service) settings for the consumer
@@ -990,6 +1004,25 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         await channel.QueueBindAsync(queueName, _options.Topic, String.Empty).AnyContext();
 
         return queueName;
+    }
+
+    // Queues created by earlier versions were declared with x-delivery-limit set to the local DeliveryLimit,
+    // and the broker refuses to redeclare a queue with a different value.
+    private bool IsDeliveryLimitMismatch(OperationInterruptedException exception)
+    {
+        return _isQuorumQueue
+            && !String.IsNullOrEmpty(_options.SubscriptionQueueName)
+            && _options.Arguments?.ContainsKey("x-delivery-limit") is not true
+            && exception.ShutdownReason is { ReplyCode: 406, ReplyText: { } replyText }
+            && replyText.Contains("x-delivery-limit", StringComparison.Ordinal);
+    }
+
+    private async Task<string> BindExistingQueueAsync(IChannel channel)
+    {
+        var result = await channel.QueueDeclarePassiveAsync(_options.SubscriptionQueueName).AnyContext();
+        await channel.QueueBindAsync(result.QueueName, _options.Topic, String.Empty).AnyContext();
+
+        return result.QueueName;
     }
 
     private async Task ClosePublisherConnectionAsync()

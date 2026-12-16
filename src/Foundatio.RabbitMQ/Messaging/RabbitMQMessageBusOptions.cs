@@ -337,7 +337,8 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
     /// <summary>
     /// Configures the message bus for RabbitMQ quorum queues using recommended settings.
     /// Disables auto-delete and exclusive mode for subscription queues,
-    /// and sets quorum-specific arguments based on the current DeliveryLimit value.
+    /// and sets the quorum queue type. The broker's own delivery limit (20 on RabbitMQ 4.0+) stays in effect
+    /// as a safety net unless <see cref="DeliveryLimit(long)"/> is called, which also sets x-delivery-limit.
     /// Preserves any existing arguments.
     /// </summary>
     /// <returns>The builder instance for method chaining.</returns>
@@ -350,7 +351,6 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
 
         // Add or update quorum-specific arguments
         Target.Arguments["x-queue-type"] = "quorum";
-        Target.Arguments["x-delivery-limit"] = Target.DeliveryLimit;
 
         return this;
     }
