@@ -554,8 +554,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Consider channel pooling or batch publishing for high-throughput scenarios.
             using (await _lock.LockAsync(cancellationToken).AnyContext())
             {
-                if (_publisherChannel is not { IsOpen: true } channel)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+                var channel = _publisherChannel;
+                if (channel is not { IsOpen: true })
+                {
+                    if (_publisherConnection is not { IsOpen: true })
+                        throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+                    channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
+                }
 
                 // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
                 // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
@@ -650,6 +656,34 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
             _logger.LogTrace("The unique channel number for the publisher is : {ChannelNumber}", _publisherChannel.ChannelNumber);
         }
+    }
+
+    private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogWarning("Publisher channel is closed while the connection is open; recreating it");
+
+        if (_publisherChannel is { } staleChannel)
+        {
+            _publisherChannel = null;
+            await staleChannel.DisposeAsync().AnyContext();
+        }
+
+        var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+        try
+        {
+            if (_delayedExchangePluginEnabled is true)
+                await DeclareDelayedExchangeAsync(channel).AnyContext();
+            else
+                await CreateRegularExchangeAsync(channel).AnyContext();
+        }
+        catch
+        {
+            await channel.DisposeAsync().AnyContext();
+            throw;
+        }
+
+        _publisherChannel = channel;
+        return channel;
     }
 
     private Task OnPublisherConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)

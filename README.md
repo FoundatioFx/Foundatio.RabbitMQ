@@ -107,6 +107,7 @@ What to expect:
 - With `AcknowledgementStrategy.Automatic`, a message that was still being handled when the channel was lost is redelivered by the broker, so handlers should be idempotent. With the default `FireAndForget`, messages already delivered to the client are lost.
 - Messages published while the queue does not exist are lost. A `SubscribeAsync` call made during a rebuild returns before the subscription is back.
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
+- If the broker closes the publisher channel while the connection stays open (for example after its exchange is deleted), the next publish recreates the channel and redeclares the exchange.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
 ### OpenTelemetry
