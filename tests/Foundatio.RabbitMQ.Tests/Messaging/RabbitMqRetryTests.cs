@@ -181,6 +181,57 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.Single(messageIds.Distinct());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WhenRetriesAreExhausted_DeadLettersMessageToConfiguredExchange(bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"retry-dlx-{Guid.NewGuid():N}";
+        string deadLetterQueue = $"retry-dlq-{Guid.NewGuid():N}";
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, cancellationToken: TestCancellationToken);
+        await channel.QueueDeclareAsync(deadLetterQueue, durable: true, exclusive: false, autoDelete: false, cancellationToken: TestCancellationToken);
+        await channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, String.Empty, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = new RabbitMQMessageBus(o =>
+        {
+            o.ConnectionString(fixture.MessagingConnectionString!)
+                .Topic($"retry-topic-{Guid.NewGuid():N}")
+                .SubscriptionQueueName($"retry-queue-{Guid.NewGuid():N}")
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .DeadLetterExchange(deadLetterExchange)
+                .LoggerFactory(Log);
+
+            if (useQuorumQueue)
+                o.UseQuorumQueues();
+
+            return o;
+        });
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => throw new InvalidOperationException("Simulated handler failure"), TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "exhaust-me" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        BasicGetResult? deadLettered = null;
+        while (deadLettered is null)
+        {
+            deadLettered = await channel.BasicGetAsync(deadLetterQueue, autoAck: true, timeout.Token);
+            if (deadLettered is null)
+                await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token);
+        }
+
+        Assert.Contains("exhaust-me", System.Text.Encoding.UTF8.GetString(deadLettered.Body.Span));
+    }
+
     private RabbitMQMessageBus CreateClassicBus(string topic)
     {
         return new RabbitMQMessageBus(o => o
