@@ -95,6 +95,19 @@ The `rabbitmq_delayed_message_exchange` plugin is [archived and no longer mainta
 
 This library uses the `RabbitMQ.Client` package (AMQP 0.9.1). To use AMQP 1.0 features, consider the [Amqp.Net Lite](https://github.com/Azure/amqpnetlite) library or the [RabbitMQ AMQP 1.0 .NET client](https://github.com/rabbitmq/rabbitmq-amqp-dotnet-client).
 
+### Connection Recovery
+
+The RabbitMQ client automatically reconnects after a dropped connection (network failure, broker restart, rolling upgrade) and restores exchanges, queues, bindings and consumers. `NetworkRecoveryInterval` controls the time between attempts.
+
+The broker can also end a subscription without dropping the connection: it cancels the consumer when the queue is deleted or its home node goes down, and it closes the channel when a handler exceeds the delivery acknowledgement timeout (`consumer_timeout`, 30 minutes by default). The client does not recover from these, so the message bus rebuilds the subscription itself on a new connection. It retries until it succeeds, waiting `NetworkRecoveryInterval` (5 seconds by default) between attempts and backing off up to 30 seconds.
+
+What to expect:
+
+- Look for the warnings `Consumer was cancelled by the broker` or `Subscriber channel was closed by the broker`, followed by `Resubscribed after N attempt(s)`. Repeated `Unable to resubscribe` warnings, which become errors after one minute, mean the broker cannot be reached or the queue cannot be declared.
+- With `AcknowledgementStrategy.Automatic`, a message that was still being handled when the channel was lost is redelivered by the broker, so handlers should be idempotent. With the default `FireAndForget`, messages already delivered to the client are lost.
+- A running handler delays the broker's cancel notification for that channel, because deliveries and notifications are processed in order. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
+- For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
