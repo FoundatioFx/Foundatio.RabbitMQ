@@ -176,6 +176,15 @@ Contributions are welcome! Please feel free to submit a Pull Request. See our [d
 3. Run `dotnet build` to build
 4. Run `dotnet test` to run tests
 
+The Compose brokers are for local development. Run `docker compose up -d rabbitmq rabbitmq-delayed` to start them.
+
+| Broker | AMQP | Management UI |
+| --- | --- | --- |
+| Standard | `amqp://127.0.0.1:5672` | `http://127.0.0.1:8080` |
+| Delayed-message plugin | `amqp://127.0.0.1:5673` | `http://127.0.0.1:8081` |
+
+Sign in to either local management UI with `guest` for both username and password.
+
 ## 📄 License
 
 Apache 2.0 License
