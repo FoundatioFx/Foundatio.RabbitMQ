@@ -13,11 +13,12 @@ using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
 
+[Collection(nameof(RabbitMqTestCollection))]
 public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper output)
-    : TestWithLoggingBase(output), IClassFixture<AspireFixture>
+    : TestWithLoggingBase(output)
 {
     private ChaosTestHelper? _chaos;
-    private ChaosTestHelper Chaos => _chaos ??= new(fixture.App, Log);
+    private ChaosTestHelper Chaos => _chaos ??= new(fixture, Log);
 
     [Fact]
     public async Task SubscribeAsync_WithCompetingConsumers_DistributesMessagesAcrossAll()
@@ -407,7 +408,7 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
         await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
 
         // Act
-        using var publishCts = new CancellationTokenSource();
+        using var publishCts = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         int publishCount = 0;
 
         var publishTask = Task.Run(async () =>
@@ -434,27 +435,34 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
             }
         }, publishCts.Token);
 
-        await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
-
-        string[] nodeOrder = ["chaos-1", "chaos-2", "chaos-3"];
-        foreach (string node in nodeOrder)
+        try
         {
-            _logger.LogInformation("Rolling restart: stopping {Node}", node);
-            await Chaos.StopNodeAsync(node, TestCancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
+            foreach (string node in new[] { "chaos-1", "chaos-2", "chaos-3" })
+            {
+                try
+                {
+                    await Chaos.StopNodeAsync(node, TestCancellationToken);
+                    await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
+                }
+                finally
+                {
+                    using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                    await Chaos.StartNodeAsync(node, restore.Token);
+                    await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), restore.Token);
+                }
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-
-            _logger.LogInformation("Rolling restart: starting {Node}", node);
-            await Chaos.StartNodeAsync(node, TestCancellationToken);
-            await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), TestCancellationToken);
         }
-
-        await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-        await publishCts.CancelAsync();
-
-        try { await publishTask; }
-        catch (OperationCanceledException)
+        finally
         {
-            _logger.LogDebug("Publish task cancelled during shutdown (expected)");
+            await publishCts.CancelAsync();
+            try
+            {
+                await publishTask.WaitAsync(TimeSpan.FromSeconds(15), TestCancellationToken);
+            }
+            catch (OperationCanceledException) when (publishCts.IsCancellationRequested) { }
         }
 
         await Task.Delay(TimeSpan.FromSeconds(3), TestCancellationToken);
@@ -476,100 +484,62 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
     }
 
     [Fact]
-    public async Task SubscribeAsync_AfterConsumerDisconnectWithUnackedMessages_RedeliversToNewConsumer()
+    public async Task SubscribeAsync_AfterConsumerDisconnectWithUnackedMessage_RedeliversToNewConsumer()
     {
         Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
 
         // Arrange
-        var host1 = Chaos.GetConnectionString("chaos-1");
-        var host2 = Chaos.GetConnectionString("chaos-2");
-        var host3 = Chaos.GetConnectionString("chaos-3");
-        var uri1 = new Uri(host1);
-        var uri2 = new Uri(host2);
-        var uri3 = new Uri(host3);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        string topic = $"scaling-inflight-{Guid.NewGuid():N}";
+        string queue = $"{topic}-queue";
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        string topic = "scaling-inflight-" + Guid.NewGuid().ToString("N")[..8];
-        string queueName = $"{topic}-inflight";
-        var firstDeliveries = new ConcurrentBag<string>();
-        var redeliveries = new ConcurrentBag<string>();
-        var holdGate = new AsyncManualResetEvent(false);
-        var allHosts = new[] { $"{uri1.Host}:{uri1.Port}", $"{uri2.Host}:{uri2.Port}", $"{uri3.Host}:{uri3.Port}" };
-
-        await using var publisher = new RabbitMQMessageBus(o => o
-            .ConnectionString(host1)
-            .Hosts(allHosts)
+        await using var publisher = new RabbitMQMessageBus(options => options
+            .ConnectionString(Chaos.GetConnectionString("chaos-1"))
             .Topic(topic)
             .PublisherConfirmsEnabled(true)
             .LoggerFactory(Log));
-
-        RabbitMQMessageBus? subscriber1 = new RabbitMQMessageBus(o => o
-            .ConnectionString(host3)
-            .Hosts(allHosts)
-            .Topic(topic)
-            .SubscriptionQueueName(queueName)
-            .IsSubscriptionQueueExclusive(false)
-            .SubscriptionQueueAutoDelete(false)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .PrefetchCount(5)
-            .UseQuorumQueues()
-            .DeliveryLimit(5)
-            .LoggerFactory(Log));
+        await using var subscriber = CreateSubscriber("chaos-3");
+        await subscriber.SubscribeAsync<SimpleMessageA>(async _ =>
+        {
+            started.TrySetResult();
+            await releaseHandler.Task.WaitAsync(token);
+        }, token);
+        string id = Guid.NewGuid().ToString("N");
+        await publisher.PublishAsync(new SimpleMessageA { Data = id }, cancellationToken: token);
+        await started.Task.WaitAsync(token);
 
         try
         {
-            await subscriber1.SubscribeAsync<SimpleMessageA>(async msg =>
-            {
-                _logger.LogInformation("Subscriber1 received: {Data}", msg.Data);
-                firstDeliveries.Add(msg.Data!);
-                await holdGate.WaitAsync(TestCancellationToken);
-            }, TestCancellationToken);
-
-            await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
-
-            for (int i = 0; i < 3; i++)
-            {
-                await publisher.PublishAsync(new SimpleMessageA { Data = $"inflight-{i}" },
-                    cancellationToken: TestCancellationToken);
-            }
-
-            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
-            _logger.LogInformation("Messages delivered to subscriber1 before kill: {Count}", firstDeliveries.Count);
-
             // Act
-            await subscriber1.DisposeAsync();
-            subscriber1 = null;
-
-            await using var subscriber2 = new RabbitMQMessageBus(o => o
-                .ConnectionString(host1)
-                .Hosts(allHosts)
-                .Topic(topic)
-                .SubscriptionQueueName(queueName)
-                .IsSubscriptionQueueExclusive(false)
-                .SubscriptionQueueAutoDelete(false)
-                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-                .PrefetchCount(5)
-                .UseQuorumQueues()
-                .DeliveryLimit(5)
-                .LoggerFactory(Log));
-
-            await subscriber2.SubscribeAsync<SimpleMessageA>(msg =>
-            {
-                _logger.LogInformation("Subscriber2 received (redelivery): {Data}", msg.Data);
-                redeliveries.Add(msg.Data!);
-            }, TestCancellationToken);
-
-            await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
+            await Chaos.SetBrokerRunningAsync("chaos-3", false, token);
+            await using var replacement = CreateSubscriber("chaos-1");
+            await replacement.SubscribeAsync<SimpleMessageA>(message => received.TrySetResult(message.Data!), token);
 
             // Assert
-            _logger.LogInformation("Redelivered messages: {Count}", redeliveries.Count);
-            Assert.True(redeliveries.Count >= 1,
-                $"Expected at least 1 redelivered message after subscriber disconnect, got {redeliveries.Count}");
+            Assert.Equal(id, await received.Task.WaitAsync(token));
         }
         finally
         {
-            holdGate.Set();
-            if (subscriber1 is not null)
-                await subscriber1.DisposeAsync();
+            releaseHandler.TrySetResult();
+            using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await Chaos.SetBrokerRunningAsync("chaos-3", true, restore.Token);
         }
+
+        RabbitMQMessageBus CreateSubscriber(string node) => new(options => options
+            .ConnectionString(Chaos.GetConnectionString(node))
+            .Topic(topic)
+            .SubscriptionQueueName(queue)
+            .IsDurable(true)
+            .IsSubscriptionQueueExclusive(false)
+            .SubscriptionQueueAutoDelete(false)
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .UseQuorumQueues()
+            .PrefetchCount(1)
+            .LoggerFactory(Log));
     }
 }
