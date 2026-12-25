@@ -422,35 +422,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _logger.LogDebug("Processing message ({MessageId}) with delivery count {DeliveryCount} of {DeliveryLimit} (Queue type: {QueueType})",
             envelope.BasicProperties.MessageId, retryCount, _options.DeliveryLimit, _isQuorumQueue ? "quorum" : "classic");
 
-        // Rule 3: Handle messages that have exceeded the delivery limit
+        // Rule 3: Retries are exhausted. Reject without requeueing so the broker dead-letters the message to the
+        // configured dead-letter exchange (queue argument or policy), or drops it when none is configured.
         if (retryCount >= _options.DeliveryLimit)
         {
-            if (_isQuorumQueue)
-            {
-                // Check if we're significantly over the limit (suggests broker config mismatch)
-                if (retryCount >= _options.DeliveryLimit + 1)
-                {
-                    _logger.LogWarning(
-                        "Quorum queue message ({MessageId}) delivery count ({DeliveryCount}) is over configured limit ({DeliveryLimit})",
-                        envelope.BasicProperties.MessageId, retryCount, _options.DeliveryLimit);
-                    await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-                }
-                else
-                {
-                    _logger.LogDebug(
-                        "Quorum queue message ({MessageId}) has exceeded delivery limit ({DeliveryLimit}): Rejecting to let broker handle",
-                        envelope.BasicProperties.MessageId, _options.DeliveryLimit);
-                    await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
-                }
-            }
-            else
-            {
-                _logger.LogDebug(
-                    "Classic queue message ({MessageId}) has reached the delivery limit of {DeliveryLimit}: Acknowledging message",
-                    envelope.BasicProperties.MessageId, _options.DeliveryLimit);
-                await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-            }
-
+            _logger.LogWarning("Message ({MessageId}) still failed after {DeliveryLimit} retries and was rejected without requeue ({QueueType} queue)",
+                envelope.BasicProperties.MessageId, _options.DeliveryLimit, _isQuorumQueue ? "quorum" : "classic");
+            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
             return;
         }
 
@@ -1000,6 +978,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         var arguments = _options.Arguments is not null
             ? new Dictionary<string, object?>(_options.Arguments)
             : new Dictionary<string, object?>();
+
+        // Only quorum queues accept this argument; for classic queues the message bus enforces the limit itself.
+        if (!_isQuorumQueue)
+            arguments.Remove("x-delivery-limit");
 
         if (!String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
         {

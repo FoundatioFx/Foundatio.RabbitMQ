@@ -75,10 +75,10 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     public bool GlobalQos { get; set; }
 
     /// <summary>
-    /// Sets the maximum number of times a message can be delivered (retried) before it is discarded. If using
-    /// classic queues, we will republish the message with an x-delivery-count header and acknowledge the previous message.
+    /// Sets the maximum number of times a message is retried after its first delivery fails. It is then dead-lettered,
+    /// or dropped when no dead-letter exchange is configured. If using classic queues, we will republish the message with an x-delivery-count header and acknowledge the previous message.
     ///
-    /// Setting this to -1 means there is no limit on the number of deliveries.
+    /// Setting this to -1 means there is no limit on the number of retries.
     /// </summary>
     public long DeliveryLimit { get; set; } = 2;
 
