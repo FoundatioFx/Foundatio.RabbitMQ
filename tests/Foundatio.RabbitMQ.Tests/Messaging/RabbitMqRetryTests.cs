@@ -93,6 +93,50 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task DisposeAsync_WhileRetryIsBeingPublished_DoesNotDuplicateTheMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+
+        // Repeated because where the disposal interrupts the retry is up to chance.
+        for (int i = 0; i < 10; i++)
+        {
+            string queueName = $"retry-queue-{Guid.NewGuid():N}";
+            var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var options = new RabbitMQMessageBusOptionsBuilder()
+                .ConnectionString(fixture.MessagingConnectionString!)
+                .Topic($"retry-topic-{Guid.NewGuid():N}")
+                .SubscriptionQueueName(queueName)
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .LoggerFactory(Log)
+                .Build();
+            options.DeliveryLimit = Int64.MaxValue;
+
+            var messageBus = new RabbitMQMessageBus(options);
+            await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
+            {
+                if (m.Properties.ContainsKey("x-original-message-id"))
+                    retrying.TrySetResult();
+
+                throw new InvalidOperationException("Simulated handler failure");
+            }, TestCancellationToken);
+            await messageBus.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
+            await retrying.Task.WaitAsync(_timeout, TestCancellationToken);
+
+            // Act
+            await messageBus.DisposeAsync();
+
+            // Assert
+            uint messageCount = await channel.QueueDeleteAsync(queueName, cancellationToken: TestCancellationToken);
+            Assert.Equal(1u, messageCount);
+        }
+    }
+
+    [Fact]
     public async Task SubscribeAsync_WhenQueueIsDeletedBeforeRetry_ReportsFailedRepublish()
     {
         // Arrange

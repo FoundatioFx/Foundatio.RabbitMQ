@@ -28,6 +28,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncLock _subscriberLock = new();
+    private readonly AsyncLock _retryLock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
     private readonly ConnectionFactory _factory;
     private readonly List<AmqpTcpEndpoint> _endpoints;
@@ -486,22 +487,35 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         properties.Headers = headers;
 
+        // Closing the subscription waits for this lock, because closing it between the publish and the acknowledgement
+        // would return the original to the queue next to its retry.
+        using (await _retryLock.LockAsync(envelope.CancellationToken).AnyContext())
+        {
+            if (await TryPublishRetryAsync(envelope, subscription, properties).AnyContext())
+            {
+                await subscription.Channel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
+                _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
+                    envelope.BasicProperties.MessageId, originalMessageId, currentRetryCount + 1);
+                return;
+            }
+        }
+
+        if (CanSettle(subscription.Channel, envelope))
+            await subscription.Channel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+    }
+
+    private async Task<bool> TryPublishRetryAsync(BasicDeliverEventArgs envelope, Subscription subscription, BasicProperties properties)
+    {
         try
         {
             await PublishRetryAsync(subscription.QueueName, envelope.Body, properties, envelope.CancellationToken).AnyContext();
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to republish message ({MessageId}); returning it to the queue", envelope.BasicProperties.MessageId);
-            if (CanSettle(subscription.Channel, envelope))
-                await subscription.Channel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
-
-            return;
+            return false;
         }
-
-        await subscription.Channel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-        _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
-            envelope.BasicProperties.MessageId, originalMessageId, currentRetryCount + 1);
     }
 
     /// <summary>
@@ -1089,6 +1103,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             return;
 
         using (await _subscriberLock.LockAsync().AnyContext())
+        using (await _retryLock.LockAsync().AnyContext())
         {
             _logger.LogTrace("CloseSubscriptionAsync");
 
