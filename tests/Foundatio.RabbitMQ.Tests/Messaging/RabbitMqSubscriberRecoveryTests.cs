@@ -120,6 +120,80 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await PublishUntilReceivedAsync(messageBus, received, "after-restart", TimeSpan.FromSeconds(90));
     }
 
+    [Fact]
+    public async Task SubscribeAsync_WhenResubscribeAttemptIsCanceled_KeepsRetrying()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = $"recovery-canceled-{Guid.NewGuid():N}";
+        var received = new ConcurrentBag<string>();
+
+        await using var messageBus = CreateInterceptedBus(queueName);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+        await PublishUntilReceivedAsync(messageBus, received, "before-cancel", _resumeTimeout);
+
+        // The client reports a connection attempt that timed out as canceled.
+        messageBus.OnConnecting = attempt => attempt == 1
+            ? Task.FromException(new OperationCanceledException("Simulated connection timeout"))
+            : Task.CompletedTask;
+
+        // Act
+        await DeleteQueueAsync(fixture.MessagingConnectionString!, queueName);
+
+        // Assert
+        await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
+        Assert.Equal(2, messageBus.ConnectionAttempts);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhileResubscribeIsRetrying_CreatesOnlyOneSubscription()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = $"recovery-shared-{Guid.NewGuid():N}";
+        var received = new ConcurrentBag<string>();
+        var firstAttemptFailed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = CreateInterceptedBus(queueName);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+        await PublishUntilReceivedAsync(messageBus, received, "before-cancel", _resumeTimeout);
+
+        messageBus.OnConnecting = async attempt =>
+        {
+            if (attempt == 1)
+            {
+                firstAttemptFailed.SetResult();
+                throw new InvalidOperationException("Simulated connection failure");
+            }
+
+            // Stay connecting until the background retry is due and has to wait for this subscription.
+            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
+        };
+        await DeleteQueueAsync(fixture.MessagingConnectionString!, queueName);
+        await firstAttemptFailed.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageB>(_ => { }, TestCancellationToken);
+
+        // Assert
+        await Task.Delay(TimeSpan.FromSeconds(4), TestCancellationToken);
+        Assert.Equal(2, messageBus.ConnectionAttempts);
+        await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
+    }
+
+    private InterceptedMessageBus CreateInterceptedBus(string queueName)
+    {
+        return new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"recovery-topic-{Guid.NewGuid():N}")
+            .SubscriptionQueueName(queueName)
+            .IsSubscriptionQueueExclusive(false)
+            .SubscriptionQueueAutoDelete(false)
+            .NetworkRecoveryInterval(TimeSpan.FromSeconds(1))
+            .LoggerFactory(Log)
+            .Build());
+    }
+
     private RabbitMQMessageBus CreateDurableBus(string connectionString, string queueName,
         AcknowledgementStrategy acknowledgementStrategy = AcknowledgementStrategy.FireAndForget, string? topic = null)
     {
