@@ -390,10 +390,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_options.AcknowledgementStrategy != AcknowledgementStrategy.Automatic)
             return false;
 
-        if (channel.IsOpen)
+        // Once disposal starts, messages are no longer passed to handlers, so acknowledging one could lose it.
+        if (channel.IsOpen && !IsDisposed)
             return true;
 
-        _logger.LogDebug("Subscriber channel closed before message ({MessageId}) could be settled; the broker will redeliver it", envelope.BasicProperties.MessageId);
+        _logger.LogDebug("Subscription closed before message ({MessageId}) could be settled; the broker will redeliver it", envelope.BasicProperties.MessageId);
         return false;
     }
 
