@@ -662,19 +662,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         _logger.LogWarning("Publisher channel is closed while the connection is open; recreating it");
 
-        if (_publisherChannel is { } staleChannel)
-        {
-            _publisherChannel = null;
-            await staleChannel.DisposeAsync().AnyContext();
-        }
-
         var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
         try
         {
-            if (_delayedExchangePluginEnabled is true)
-                await DeclareDelayedExchangeAsync(channel).AnyContext();
-            else
-                await CreateRegularExchangeAsync(channel).AnyContext();
+            await DeclareExchangeAsync(channel).AnyContext();
         }
         catch
         {
@@ -682,7 +673,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             throw;
         }
 
+        var closedChannel = _publisherChannel;
         _publisherChannel = channel;
+
+        if (closedChannel is not null)
+            await closedChannel.DisposeAsync().AnyContext();
+
         return channel;
     }
 
