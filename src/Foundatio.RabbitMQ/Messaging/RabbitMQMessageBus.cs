@@ -142,13 +142,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (OperationInterruptedException ex) when (IsDeliveryLimitMismatch(ex))
         {
-            _logger.LogWarning("Queue {QueueName} was declared by an earlier version with x-delivery-limit={DeliveryLimit}, which stays in effect until the queue is recreated. Set the same value with DeliveryLimit() to keep it and suppress this warning",
-                _options.SubscriptionQueueName, _options.DeliveryLimit);
-
             await channel.DisposeAsync().AnyContext();
             channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
             channel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
             queueName = await CreateQueueAsync(channel, useLegacyDeliveryLimit: true).AnyContext();
+
+            _logger.LogWarning("Queue {QueueName} was declared by an earlier version with x-delivery-limit={DeliveryLimit}, which stays in effect until the queue is recreated. Set the same value with DeliveryLimit() to keep it and suppress this warning",
+                queueName, _options.DeliveryLimit);
         }
 
         // Set QoS (Quality of Service) settings for the consumer

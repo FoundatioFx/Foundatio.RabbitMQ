@@ -60,6 +60,7 @@ public class RabbitMqQuorumQueueOptionsTests(AspireFixture fixture, ITestOutputH
 
         // Assert
         Assert.Equal("existing-queue", await received.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken));
+        Assert.Contains(Log.LogEntries, e => e.Message.Contains("was declared by an earlier version", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -78,6 +79,23 @@ public class RabbitMqQuorumQueueOptionsTests(AspireFixture fixture, ITestOutputH
 
         // Assert
         Assert.Contains("x-consumer-timeout", exception.Message);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithQueueDeclaredWithAnotherDeliveryLimit_ThrowsWithoutWarning()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = await DeclareQueueFromEarlierVersionAsync(deliveryLimit: 5);
+        await using var messageBus = new RabbitMQMessageBus(o => ConfigureQuorumBus(o, queueName));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<OperationInterruptedException>(() =>
+            messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken));
+
+        // Assert
+        Assert.Contains("x-delivery-limit", exception.Message);
+        Assert.DoesNotContain(Log.LogEntries, e => e.Message.Contains("was declared by an earlier version", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -132,14 +150,14 @@ public class RabbitMqQuorumQueueOptionsTests(AspireFixture fixture, ITestOutputH
             .LoggerFactory(Log);
     }
 
-    private async Task<string> DeclareQueueFromEarlierVersionAsync()
+    private async Task<string> DeclareQueueFromEarlierVersionAsync(long deliveryLimit = 2)
     {
         string queueName = $"quorum-limit-{Guid.NewGuid():N}";
         var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
         await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
         await channel.QueueDeclareAsync(queueName, durable: true, exclusive: false, autoDelete: false,
-            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = 2L },
+            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = deliveryLimit },
             cancellationToken: TestCancellationToken);
 
         return queueName;
