@@ -425,7 +425,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         // configured dead-letter exchange (queue argument or policy), or drops it when none is configured.
         if (retryCount >= _options.DeliveryLimit)
         {
-            _logger.LogWarning("Message ({MessageId}) exhausted its {DeliveryLimit} delivery attempts and was rejected without requeue ({QueueType} queue)",
+            _logger.LogWarning("Message ({MessageId}) still failed after {DeliveryLimit} retries and was rejected without requeue ({QueueType} queue)",
                 envelope.BasicProperties.MessageId, _options.DeliveryLimit, _isQuorumQueue ? "quorum" : "classic");
             await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
             return;
@@ -964,6 +964,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         var arguments = _options.Arguments is not null
             ? new Dictionary<string, object?>(_options.Arguments)
             : new Dictionary<string, object?>();
+
+        // Only quorum queues accept this argument; for classic queues the message bus enforces the limit itself.
+        if (!_isQuorumQueue)
+            arguments.Remove("x-delivery-limit");
 
         if (!String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
         {

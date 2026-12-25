@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
@@ -205,6 +207,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
                 .IsSubscriptionQueueExclusive(false)
                 .SubscriptionQueueAutoDelete(false)
                 .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .DeliveryLimit(1)
                 .DeadLetterExchange(deadLetterExchange)
                 .LoggerFactory(Log);
 
@@ -213,7 +216,12 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
 
             return o;
         });
-        await messageBus.SubscribeAsync<SimpleMessageA>(_ => throw new InvalidOperationException("Simulated handler failure"), TestCancellationToken);
+        int invocations = 0;
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            Interlocked.Increment(ref invocations);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
 
         // Act
         await messageBus.PublishAsync(new SimpleMessageA { Data = "exhaust-me" }, cancellationToken: TestCancellationToken);
@@ -229,7 +237,11 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
                 await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token);
         }
 
-        Assert.Contains("exhaust-me", System.Text.Encoding.UTF8.GetString(deadLettered.Body.Span));
+        Assert.Contains("exhaust-me", Encoding.UTF8.GetString(deadLettered.Body.Span));
+        Assert.Equal(2, Volatile.Read(ref invocations));
+        var deaths = Assert.IsType<List<object>>(deadLettered.BasicProperties.Headers!["x-death"]);
+        var death = Assert.IsType<Dictionary<string, object>>(Assert.Single(deaths));
+        Assert.Equal("rejected", Encoding.UTF8.GetString((byte[])death["reason"]));
     }
 
     private RabbitMQMessageBus CreateClassicBus(string topic)
