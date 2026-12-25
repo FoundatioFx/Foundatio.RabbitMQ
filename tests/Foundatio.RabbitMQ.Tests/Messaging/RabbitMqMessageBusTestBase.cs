@@ -14,7 +14,7 @@ namespace Foundatio.RabbitMQ.Tests.Messaging;
 
 public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestOutputHelper output) : MessageBusTestBase(output)
 {
-    private readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
+    protected readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
     protected readonly string ConnectionString = connectionString;
     protected virtual bool UsesQuorumQueues => true;
 
@@ -25,6 +25,7 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
 
         return new RabbitMQMessageBus(o =>
         {
+            o.Topic(_topic);
             o.SubscriptionQueueName($"{_topic}_{Guid.NewGuid():N}");
             o.ConnectionString(ConnectionString);
             o.UseQuorumQueues();

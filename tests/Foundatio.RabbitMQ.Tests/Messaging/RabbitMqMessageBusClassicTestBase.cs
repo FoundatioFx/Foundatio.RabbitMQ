@@ -23,6 +23,7 @@ public abstract class RabbitMqMessageBusClassicTestBase : RabbitMqMessageBusTest
 
         return new RabbitMQMessageBus(o =>
         {
+            o.Topic(_topic);
             o.ConnectionString(ConnectionString);
             o.LoggerFactory(Log);
 
