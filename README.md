@@ -123,6 +123,22 @@ This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues al
 - Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
 - Earlier versions always set the broker's limit to 2. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
 
+### Production Checklist
+
+Queue settings apply when the queue is created, and the broker refuses to redeclare an existing queue with different ones. To change them, recreate the queue, or use a policy for the settings that RabbitMQ allows in one.
+
+| Area | Recommendation |
+| --- | --- |
+| Queue | By default a subscriber's queue is exclusive: it is deleted with its messages when the connection closes. For durable subscribers, set `SubscriptionQueueName(...)` and call `UseQuorumQueues()`, or on a single node use a classic queue with `IsSubscriptionQueueExclusive(false)` and `SubscriptionQueueAutoDelete(false)`. |
+| Acknowledgements | `FireAndForget` (default) is at-most-once: a message is lost if its handler throws, or if the process or connection dies first. When messages must not be lost, use `Automatic` with a durable subscriber's queue, and make handlers idempotent. |
+| Prefetch | With `Automatic`, choose `PrefetchCount` deliberately: 100-300 suits fast handlers, use less for slow ones. Without a limit, one consumer can pull the whole backlog into memory. It has no effect with `FireAndForget`. |
+| Dead-lettering | Set `DeadLetterExchange(...)` or a vhost policy, and create that exchange and a queue bound to it with the matching routing key yourself: this library creates neither. By default the broker silently drops messages it can't route there, and can lose them if a node fails. To avoid both on quorum queues, pass `DeadLetterStrategy.AtLeastOnce` to `DeadLetterExchange(...)` and set `OverflowBehavior(QueueOverflowBehavior.RejectPublish)`: the message then stays in its queue until the dead-letter queue confirms it. |
+| Publishing | Turn on `PublisherConfirmsEnabled()` for messages that must not be lost: each publish then waits for the broker's confirmation. Without it, a publish can be lost with no error. Even a confirmed message is dropped if no subscriber's queue exists yet. `PublishRecoveryTimeout` controls how long publishes wait for a dropped connection to recover. |
+| Detecting dead connections | Keep heartbeats enabled (`RequestedHeartbeat`, 60 seconds by default). Lower values detect failures faster, but below 5 seconds they are likely to cause false alarms. |
+| Acknowledgement timeout | The broker ends the subscription and redelivers when a message isn't acknowledged in time (30 minutes by default). The time starts at delivery, so messages waiting in the prefetch buffer count too: keep `PrefetchCount` times the handler duration below the timeout, or raise it (`consumer_timeout`, or `ConsumerTimeout(...)` for quorum queues on RabbitMQ 4.3+). |
+| Permissions | Classic retries need write permission on `amq.default`. `DeadLetterExchange(...)` needs read permission on the queue and write permission on the exchange. |
+| Rolling upgrades | List every node in `Hosts(...)` so that clients can reconnect to another one. Expect warnings about cancelled consumers and lost connections, and possibly recovery errors, until `Resubscribed` or `recovery succeeded` is logged at information level. Alert on `Unable to resubscribe` errors and on recovery errors that keep repeating. |
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.
