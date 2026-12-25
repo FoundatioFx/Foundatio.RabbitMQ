@@ -141,6 +141,14 @@ public class ChaosTestHelper
     public Task SetBrokerRunningAsync(string resourceName, bool running, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, running ? "rabbitmqctl start_app" : "rabbitmqctl stop_app", cancellationToken);
 
+    public async Task<string> CreateQuorumVirtualHostAsync(string resourceName, CancellationToken cancellationToken)
+    {
+        string virtualHost = $"quorum-{Guid.NewGuid():N}";
+        await DockerExecAsync(resourceName, $"rabbitmqctl add_vhost {virtualHost} --default-queue-type quorum", cancellationToken);
+        await DockerExecAsync(resourceName, $"rabbitmqctl set_permissions -p {virtualHost} guest .* .* .*", cancellationToken);
+        return $"{GetConnectionString(resourceName)}/{virtualHost}";
+    }
+
     public Task<string> GetQuorumStatusAsync(string resourceName, string queue, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, $"rabbitmq-queues quorum_status {queue}", cancellationToken);
 

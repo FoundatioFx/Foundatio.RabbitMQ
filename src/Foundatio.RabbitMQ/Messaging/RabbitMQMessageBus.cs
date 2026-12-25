@@ -147,8 +147,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             channel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
             queueName = await CreateQueueAsync(channel, useLegacyDeliveryLimit: true).AnyContext();
 
-            _logger.LogWarning("Queue {QueueName} was declared by an earlier version with x-delivery-limit={DeliveryLimit}, which stays in effect until the queue is recreated. Set the same value with DeliveryLimit() to keep it and suppress this warning",
-                queueName, _options.DeliveryLimit);
+            _logger.LogWarning("Queue {QueueName} was declared by an earlier version with a delivery limit that stays in effect until the queue is recreated. Call UseQuorumQueues() and set the same value with DeliveryLimit() to keep it and suppress this warning ({ReplyText})",
+                queueName, ex.ShutdownReason?.ReplyText);
         }
 
         // Set QoS (Quality of Service) settings for the consumer
@@ -981,10 +981,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             : new Dictionary<string, object?>();
 
         // Only quorum queues accept this argument; for classic queues the message bus enforces the limit itself.
-        if (!_isQuorumQueue)
+        if (useLegacyDeliveryLimit)
+            arguments.TryAdd("x-delivery-limit", _options.DeliveryLimit);
+        else if (!_isQuorumQueue)
             arguments.Remove("x-delivery-limit");
-        else if (useLegacyDeliveryLimit)
-            arguments["x-delivery-limit"] = _options.DeliveryLimit;
 
         if (!String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
         {
@@ -1054,12 +1054,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     /// <summary>
     /// Earlier versions declared quorum queues with x-delivery-limit set to <see cref="RabbitMQMessageBusOptions.DeliveryLimit"/>,
-    /// and the broker refuses to redeclare a queue with different arguments.
+    /// and the broker refuses to redeclare a queue with different arguments. This includes queues that are only quorum queues
+    /// because of the virtual host's default queue type, which the message bus doesn't know about.
     /// </summary>
     private bool IsDeliveryLimitMismatch(OperationInterruptedException exception)
     {
-        return _isQuorumQueue
-            && _options.Arguments?.ContainsKey("x-delivery-limit") is not true
+        bool sentDeliveryLimit = _isQuorumQueue && _options.Arguments?.ContainsKey("x-delivery-limit") is true;
+
+        return !sentDeliveryLimit
             && exception.ShutdownReason is { ReplyCode: 406, ReplyText: { } replyText }
             && replyText.Contains("x-delivery-limit", StringComparison.Ordinal);
     }

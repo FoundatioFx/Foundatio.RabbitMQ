@@ -63,6 +63,38 @@ public class RabbitMqQuorumQueueOptionsTests(AspireFixture fixture, ITestOutputH
         Assert.Contains(Log.LogEntries, e => e.Message.Contains("was declared by an earlier version", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SubscribeAsync_WithQueueFromEarlierVersionAndQuorumByDefault_KeepsConsuming(bool setLimitInArguments)
+    {
+        // Arrange
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+        string connectionString = await new ChaosTestHelper(fixture, Log).CreateQuorumVirtualHostAsync("chaos-1", TestCancellationToken);
+        var arguments = new Dictionary<string, object?> { ["x-delivery-limit"] = 5L };
+        string queueName = await DeclareQueueAsync(connectionString, arguments);
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var messageBus = new RabbitMQMessageBus(o =>
+        {
+            o.ConnectionString(connectionString)
+                .SubscriptionQueueName(queueName)
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .LoggerFactory(Log);
+
+            return setLimitInArguments ? o.Arguments(arguments) : o.DeliveryLimit(5);
+        });
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.TrySetResult(m.Data!), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "existing-queue" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal("existing-queue", await received.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken));
+        Assert.Contains(Log.LogEntries, e => e.Message.Contains("was declared by an earlier version", StringComparison.Ordinal)
+            && e.Message.Contains("current is the value '5'", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task SubscribeAsync_WithQueueFromEarlierVersionAndOtherChangedArgument_Throws()
     {
@@ -150,15 +182,20 @@ public class RabbitMqQuorumQueueOptionsTests(AspireFixture fixture, ITestOutputH
             .LoggerFactory(Log);
     }
 
-    private async Task<string> DeclareQueueFromEarlierVersionAsync(long deliveryLimit = 2)
+    private Task<string> DeclareQueueFromEarlierVersionAsync(long deliveryLimit = 2)
+    {
+        return DeclareQueueAsync(fixture.MessagingConnectionString!,
+            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = deliveryLimit });
+    }
+
+    private async Task<string> DeclareQueueAsync(string connectionString, Dictionary<string, object?> arguments)
     {
         string queueName = $"quorum-limit-{Guid.NewGuid():N}";
-        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        var factory = new ConnectionFactory { Uri = new Uri(connectionString) };
         await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
         await channel.QueueDeclareAsync(queueName, durable: true, exclusive: false, autoDelete: false,
-            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = deliveryLimit },
-            cancellationToken: TestCancellationToken);
+            arguments, cancellationToken: TestCancellationToken);
 
         return queueName;
     }
