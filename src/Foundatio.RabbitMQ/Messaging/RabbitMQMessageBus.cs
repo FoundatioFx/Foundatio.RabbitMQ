@@ -817,7 +817,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_options.SingleActiveConsumer)
             arguments["x-single-active-consumer"] = true;
 
-        // Quorum queues always support priorities, and the broker refuses to declare one with this argument.
+        // Classic queues only: priorities need no argument on quorum queues, and the broker refuses to declare one with it.
         if (_options.MaxPriority.HasValue && !_isQuorumQueue)
             arguments["x-max-priority"] = (int)_options.MaxPriority.Value;
 

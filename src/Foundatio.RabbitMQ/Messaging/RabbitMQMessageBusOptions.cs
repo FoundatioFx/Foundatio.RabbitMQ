@@ -173,8 +173,8 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     /// <summary>
     /// Maximum number of priority levels for classic queues (1-32).
     /// Messages published with a higher priority value are delivered to consumers before lower-priority messages.
-    /// Set via the x-max-priority queue argument. It is not sent for quorum queues, which always support
-    /// priorities (32 strict levels on RabbitMQ 4.3+, two levels on earlier versions).
+    /// Set via the x-max-priority queue argument. It is not sent for quorum queues, where priorities
+    /// are always enabled (32 strict levels on RabbitMQ 4.3+, two levels on 4.0-4.2, not supported before 4.0).
     /// See: https://www.rabbitmq.com/docs/priority
     /// </summary>
     public byte? MaxPriority { get; set; }
@@ -430,8 +430,8 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
 
     /// <summary>
     /// Enables message priority on classic queues. Messages published with higher priority are
-    /// delivered to consumers before lower-priority messages. Quorum queues always support priorities
-    /// (32 strict levels on RabbitMQ 4.3+), so this setting has no effect on them.
+    /// delivered to consumers before lower-priority messages. This setting has no effect on quorum queues,
+    /// where priorities are always enabled on RabbitMQ 4.0+ (32 strict levels on 4.3+).
     /// </summary>
     /// <param name="maxPriority">Maximum priority levels for classic queues (1-32). Default: 32.</param>
     public RabbitMQMessageBusOptionsBuilder UseMessagePriority(byte maxPriority = 32)
