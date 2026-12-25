@@ -484,7 +484,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to republish message ({MessageId}); returning it to the queue", envelope.BasicProperties.MessageId);
+            _logger.LogError(ex, "Failed to republish message ({MessageId}); returning it to the queue in {Delay:g}", envelope.BasicProperties.MessageId, _factory.NetworkRecoveryInterval);
+
+            // The broker redelivers a returned message at once, so without a pause this would spin for as long as the
+            // publisher is unavailable. Holding up the other messages is fine, as their retries would fail too.
+            await Task.Delay(_factory.NetworkRecoveryInterval, envelope.CancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (CanSettle(subscription.Channel, envelope))
                 await subscription.Channel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
 
