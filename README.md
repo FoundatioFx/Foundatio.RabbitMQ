@@ -97,7 +97,7 @@ This library uses the `RabbitMQ.Client` package (AMQP 0.9.1). To use AMQP 1.0 fe
 
 ### OpenTelemetry
 
-Foundatio automatically propagates W3C trace context (`traceparent`, `tracestate` and `baggage`) through message headers. On publish, Foundatio starts a producer span and writes its context into the headers, and the message's `CorrelationId` defaults to the trace id. On receive, Foundatio starts a consumer span that continues the publisher's trace and links back to it. A message that is retried keeps the trace context of the original publish. See [Distributed Tracing](https://foundatio.dev/guide/distributed-tracing).
+Foundatio automatically propagates W3C trace context (`traceparent`, `tracestate` and `baggage`) through message headers. On publish, Foundatio starts a producer span and writes its context into the headers, and the message's `CorrelationId` defaults to the trace id. On receive, Foundatio starts a consumer span that continues the publisher's trace and links back to it. A message that is retried continues the trace of the original publish. See [Distributed Tracing](https://foundatio.dev/guide/distributed-tracing).
 
 To collect Foundatio's application-level message spans, add the `"Foundatio"` source:
 
@@ -123,6 +123,8 @@ services.AddOpenTelemetry().WithTracing(tracing =>
 ```
 
 > **Note:** The [`RabbitMQ.Client.OpenTelemetry`](https://www.nuget.org/packages/RabbitMQ.Client.OpenTelemetry/) package (currently pre-release) is NOT required -- Foundatio handles cross-process trace propagation at the application level. That package adds an alternative propagation mechanism at the transport level which is redundant when using Foundatio.
+
+> **Note:** Collect the client's publisher and subscriber sources together, as `RabbitMQ.Client.*` does. The client overwrites `traceparent` with its own publish span, so with only `RabbitMQ.Client.Publisher` enabled, a retry on a classic queue starts a new trace.
 
 ### Core Features
 
