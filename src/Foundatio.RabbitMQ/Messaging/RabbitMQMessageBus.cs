@@ -660,7 +660,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
     {
-        _logger.LogWarning("Publisher channel is closed while the connection is open; recreating it");
+        var closeReason = _publisherChannel?.CloseReason;
+        _logger.LogWarning("Publisher channel is closed while the connection is open ({ReplyCode} {ReplyText}); recreating it", closeReason?.ReplyCode, closeReason?.ReplyText);
 
         var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
         try
