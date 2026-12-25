@@ -125,17 +125,19 @@ This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues al
 
 ### Production Checklist
 
+Queue settings apply when the queue is created, and the broker refuses to redeclare an existing queue with different ones. To change them, recreate the queue, or use a policy for the settings that RabbitMQ allows in one.
+
 | Area | Recommendation |
 | --- | --- |
-| Queue type | Use quorum queues (`UseQuorumQueues()`) for durable subscribers on a cluster. A classic queue lives on one node and is unavailable while that node restarts. |
-| Acknowledgements | `FireAndForget` (default) is at-most-once: messages already delivered are lost if the process or connection dies. Use `Automatic` when messages must not be lost, and make handlers idempotent. |
-| Prefetch | Choose `PrefetchCount` deliberately (100-300 is a good starting range, lower for slow handlers): a consumer without a limit buffers the whole queue in memory. It only applies to `Automatic` acknowledgements. |
-| Dead-lettering | Set `DeadLetterExchange(...)` or a vhost policy, and create that exchange and a queue bound to it with the matching routing key yourself: this library creates neither. If one is missing, the broker silently drops the message. Even then a broker failure can lose messages on the way; quorum queues avoid that with `DeadLetterStrategy.AtLeastOnce` together with `OverflowBehavior(QueueOverflowBehavior.RejectPublish)`. |
-| Publishing | Turn on `PublisherConfirmsEnabled()` for messages that must not be lost: each publish then waits for the broker's confirmation. Without it, a publish can be lost with no error. `PublishRecoveryTimeout` controls how long publishes wait for a dropped connection to recover. |
-| Detecting dead connections | Keep heartbeats enabled (`RequestedHeartbeat`, 60 seconds by default); lower values detect failures faster. |
-| Long-running handlers | A handler that runs longer than the broker's acknowledgement timeout (30 minutes by default) loses its subscription. Keep handlers short or raise the timeout (`consumer_timeout`, or `ConsumerTimeout(...)` for quorum queues on RabbitMQ 4.3+); the bus recovers, but the message is redelivered. |
-| Permissions | Classic retries need write permission on `amq.default` (see Retries and Dead-Lettering). |
-| Rolling upgrades | Expect warnings about cancelled consumers and lost connections during broker restarts, followed by `Resubscribed` or `recovery succeeded`. Alert on `Unable to resubscribe` errors. |
+| Queue | By default a subscriber's queue is exclusive: it is deleted with its messages when the connection closes. For durable subscribers, set `SubscriptionQueueName(...)` and call `UseQuorumQueues()`, or on a single node use a classic queue with `IsSubscriptionQueueExclusive(false)` and `SubscriptionQueueAutoDelete(false)`. |
+| Acknowledgements | `FireAndForget` (default) is at-most-once: a message is lost if its handler throws, or if the process or connection dies first. When messages must not be lost, use `Automatic` with a durable subscriber's queue, and make handlers idempotent. |
+| Prefetch | With `Automatic`, choose `PrefetchCount` deliberately: 100-300 suits fast handlers, use less for slow ones. Without a limit, one consumer can pull the whole backlog into memory. It has no effect with `FireAndForget`. |
+| Dead-lettering | Set `DeadLetterExchange(...)` or a vhost policy, and create that exchange and a queue bound to it with the matching routing key yourself: this library creates neither. By default the broker silently drops messages it can't route there, and can lose them if a node fails. To avoid both on quorum queues, pass `DeadLetterStrategy.AtLeastOnce` to `DeadLetterExchange(...)` and set `OverflowBehavior(QueueOverflowBehavior.RejectPublish)`: the message then stays in its queue until the dead-letter queue confirms it. |
+| Publishing | Turn on `PublisherConfirmsEnabled()` for messages that must not be lost: each publish then waits for the broker's confirmation. Without it, a publish can be lost with no error. Even a confirmed message is dropped if no subscriber's queue exists yet. `PublishRecoveryTimeout` controls how long publishes wait for a dropped connection to recover. |
+| Detecting dead connections | Keep heartbeats enabled (`RequestedHeartbeat`, 60 seconds by default). Lower values detect failures faster, but below 5 seconds they are likely to cause false alarms. |
+| Acknowledgement timeout | The broker ends the subscription and redelivers when a message isn't acknowledged in time (30 minutes by default). The time starts at delivery, so messages waiting in the prefetch buffer count too: keep `PrefetchCount` times the handler duration below the timeout, or raise it (`consumer_timeout`, or `ConsumerTimeout(...)` for quorum queues on RabbitMQ 4.3+). |
+| Permissions | Classic retries need write permission on `amq.default`. `DeadLetterExchange(...)` needs read permission on the queue and write permission on the exchange. |
+| Rolling upgrades | List every node in `Hosts(...)` so that clients can reconnect to another one. Expect warnings about cancelled consumers and lost connections, and possibly recovery errors, until `Resubscribed` or `recovery succeeded` is logged at information level. Alert on `Unable to resubscribe` errors and on recovery errors that keep repeating. |
 
 ### OpenTelemetry
 
