@@ -121,7 +121,8 @@ When the retries are exhausted, the message is rejected **without requeueing**. 
 This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues also have a limit in the broker (20 since RabbitMQ 4.0), which covers redeliveries that don't come from a failing handler, such as dropped connections. `UseQuorumQueues()` leaves the broker's limit alone; calling `DeliveryLimit(n)` also sets it to `n`.
 
 - Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
-- Earlier versions always set the broker's limit to 2. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
+- Earlier versions always set the broker's limit, to 2 by default. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
+- Earlier versions can't subscribe to a queue that was created without that limit. Recreate queues only after every instance is upgraded, or call `DeliveryLimit(2)` to stay compatible while versions are mixed or if you may need to roll back.
 
 ### OpenTelemetry
 
