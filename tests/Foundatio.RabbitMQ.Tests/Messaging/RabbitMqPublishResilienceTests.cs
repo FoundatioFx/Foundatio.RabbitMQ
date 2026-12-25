@@ -1,8 +1,10 @@
 using System;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -151,6 +153,38 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
     }
 
     [Fact]
+    public async Task DisposeAsync_WhileFirstPublishIsConnecting_LeavesNoConnectionOpen()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowConnecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        IConnection? connection = null;
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(ConnectionString)
+            .Topic($"dispose-while-connecting-{Guid.NewGuid():N}")
+            .LoggerFactory(Log)
+            .Build());
+        messageBus.OnConnecting = _ =>
+        {
+            connecting.TrySetResult();
+            return allowConnecting.Task;
+        };
+        messageBus.OnConnected = c => connection = c;
+        var publish = messageBus.PublishAsync(new SimpleMessageA { Data = "never sent" }, cancellationToken: TestCancellationToken);
+        await connecting.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Act
+        var dispose = messageBus.DisposeAsync().AsTask();
+        allowConnecting.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Assert
+        await Assert.ThrowsAnyAsync<Exception>(() => publish);
+        Assert.False(connection is { IsOpen: true });
+    }
+
+    [Fact]
     public async Task PublishAsync_RecoveryErrorDoesNotOpenGate_WaitsUntilTimeout()
     {
         Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
@@ -178,5 +212,92 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
 
         var ex = await Assert.ThrowsAsync<MessageBusException>(() => publishTask);
         Assert.Contains("connection recovery did not complete within", ex.Message);
+    }
+
+    [Fact]
+    public async Task PublishAsync_AfterBrokerClosesPublisherChannel_DeliversToExistingSubscriber()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic($"resilience-topic-{Guid.NewGuid():N}")
+            .PublisherConfirmsEnabled()
+            .LoggerFactory(Log));
+        var received = Channel.CreateUnbounded<string>();
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Writer.TryWrite(m.Data!), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "before" }, cancellationToken: TestCancellationToken);
+        Assert.Equal("before", await ReadAsync(received));
+
+        // Act: the broker closes the channel, and only the channel, when a message exceeds max_message_size (16 MiB).
+        await Assert.ThrowsAnyAsync<Exception>(() => messageBus.PublishAsync(
+            new SimpleMessageA { Data = new string('x', 17 * 1024 * 1024) }, cancellationToken: TestCancellationToken));
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "after" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal("after", await ReadAsync(received));
+    }
+
+    [Fact]
+    public async Task PublishAsync_AfterExchangeIsDeleted_RedeclaresExchange()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        string topic = $"resilience-topic-{Guid.NewGuid():N}";
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic(topic)
+            .PublisherConfirmsEnabled()
+            .LoggerFactory(Log));
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "before" }, cancellationToken: TestCancellationToken);
+
+        await using var connection = await new ConnectionFactory { Uri = new Uri(ConnectionString) }.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeleteAsync(topic, cancellationToken: TestCancellationToken);
+
+        // Act: the first attempt finds the exchange missing and loses the channel; the resilience policy retries it.
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "after" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        await channel.ExchangeDeclarePassiveAsync(topic, TestCancellationToken);
+    }
+
+    [Fact]
+    public async Task PublishAsync_AfterChannelCannotBeRecreated_ReusesConnection()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        string topic = $"resilience-topic-{Guid.NewGuid():N}";
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(ConnectionString)
+            .Topic(topic)
+            .PublisherConfirmsEnabled()
+            .LoggerFactory(Log)
+            .Build());
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "before" }, cancellationToken: TestCancellationToken);
+        messageBus.OnConnecting = _ => Task.CompletedTask;
+
+        // The recreated channel is closed again because the exchange now exists with another type.
+        await using var connection = await new ConnectionFactory { Uri = new Uri(ConnectionString) }.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeleteAsync(topic, cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeclareAsync(topic, ExchangeType.Direct, cancellationToken: TestCancellationToken);
+        await Assert.ThrowsAnyAsync<Exception>(() => messageBus.PublishAsync(
+            new SimpleMessageA { Data = new string('x', 17 * 1024 * 1024) }, cancellationToken: TestCancellationToken));
+
+        // Act
+        await channel.ExchangeDeleteAsync(topic, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "after" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal(0, messageBus.ConnectionAttempts);
+    }
+
+    private Task<string> ReadAsync(Channel<string> received)
+    {
+        return received.Reader.ReadAsync(TestCancellationToken).AsTask().WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
     }
 }

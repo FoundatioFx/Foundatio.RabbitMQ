@@ -80,7 +80,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     protected override async Task RemoveTopicSubscriptionAsync()
     {
-        await CloseSubscriptionAsync().AnyContext();
+        // Don't wait for a subscription that is still connecting. CleanupAsync runs after that has been canceled.
+        if (_subscription is not null)
+            await CloseSubscriptionAsync().AnyContext();
     }
 
     protected override async Task CleanupAsync()
@@ -532,40 +534,69 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         await _resiliencePolicy.ExecuteAsync(async _ =>
         {
-            if (!_publisherReady.IsSet)
+            while (true)
             {
-                if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+                await WaitForPublisherRecoveryAsync(cancellationToken).AnyContext();
 
-                _logger.LogDebug("Publisher waiting for connection recovery...");
-                try
+                // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
+                // Consider channel pooling or batch publishing for high-throughput scenarios.
+                using (await _lock.LockAsync(cancellationToken).AnyContext())
                 {
-                    await _publisherReady.WaitAsync(cancellationToken)
-                        .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
+                    // The connection can be lost while this waits for the lock.
+                    if (IsPublisherRecovering)
+                        continue;
+
+                    var channel = _publisherChannel;
+                    if (channel is not { IsOpen: true })
+                    {
+                        if (_publisherConnection is not { IsOpen: true })
+                            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+                        channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
+                    }
+
+                    // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
+                    // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
+                    if (_isPublisherBlocked)
+                        throw new MessageBusException(
+                            $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
+
+                    await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
+                    return;
                 }
-                catch (TimeoutException)
-                {
-                    throw new MessageBusException(
-                        $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
-                }
-            }
-
-            // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
-            // Consider channel pooling or batch publishing for high-throughput scenarios.
-            using (await _lock.LockAsync(cancellationToken).AnyContext())
-            {
-                if (_publisherChannel is not { IsOpen: true } channel)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
-                // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
-                // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
-                if (_isPublisherBlocked)
-                    throw new MessageBusException(
-                        $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
-
-                await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
         }, cancellationToken).AnyContext();
+    }
+
+    // The client closes the connection shortly before it raises the shutdown event that resets the gate.
+    private bool IsPublisherRecovering => !_publisherReady.IsSet || _publisherConnection is { IsOpen: false };
+
+    private async Task WaitForPublisherRecoveryAsync(CancellationToken cancellationToken)
+    {
+        if (!IsPublisherRecovering)
+            return;
+
+        if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
+            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+        _logger.LogDebug("Publisher waiting for connection recovery...");
+        using var timeoutCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCancellationTokenSource.CancelAfter(_options.PublishRecoveryTimeout);
+        try
+        {
+            while (IsPublisherRecovering)
+            {
+                if (_publisherReady.IsSet)
+                    await Task.Delay(TimeSpan.FromMilliseconds(10), timeoutCancellationTokenSource.Token).AnyContext();
+
+                await _publisherReady.WaitAsync(timeoutCancellationTokenSource.Token).AnyContext();
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new MessageBusException(
+                $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
+        }
     }
 
     protected virtual IMessage ConvertToMessage(BasicDeliverEventArgs envelope)
@@ -608,7 +639,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Create the client connection, channel, declares the exchange, queue and binds
             // the exchange with the publisher queue. It requires the name of our exchange, exchange type, durability and auto-delete.
             // For now, we are using same autoDelete for both exchange and queue (it will survive a server restart)
-            _publisherConnection = await CreateConnectionAsync().AnyContext();
+            _publisherConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
             DetectServerVersion(_publisherConnection);
             RegisterPublisherConnectionEventHandlers();
 
@@ -636,7 +667,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 UnregisterPublisherConnectionEventHandlers();
                 await _publisherConnection.DisposeAsync().AnyContext();
 
-                _publisherConnection = await CreateConnectionAsync().AnyContext();
+                _publisherConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
                 DetectServerVersion(_publisherConnection);
                 RegisterPublisherConnectionEventHandlers();
 
@@ -650,6 +681,31 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
             _logger.LogTrace("The unique channel number for the publisher is : {ChannelNumber}", _publisherChannel.ChannelNumber);
         }
+    }
+
+    private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
+    {
+        var closeReason = _publisherChannel?.CloseReason;
+        _logger.LogWarning("Publisher channel is closed while the connection is open ({ReplyCode} {ReplyText}); recreating it", closeReason?.ReplyCode, closeReason?.ReplyText);
+
+        var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+        try
+        {
+            await DeclareExchangeAsync(channel).AnyContext();
+        }
+        catch
+        {
+            await channel.DisposeAsync().AnyContext();
+            throw;
+        }
+
+        var closedChannel = _publisherChannel;
+        _publisherChannel = channel;
+
+        if (closedChannel is not null)
+            await closedChannel.DisposeAsync().AnyContext();
+
+        return channel;
     }
 
     private Task OnPublisherConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)
@@ -973,9 +1029,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task ClosePublisherConnectionAsync()
     {
-        if (_publisherConnection is null)
-            return;
-
         using (await _lock.LockAsync().AnyContext())
         {
             _logger.LogTrace("ClosePublisherConnectionAsync");
@@ -997,9 +1050,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task CloseSubscriptionAsync()
     {
-        if (_subscription is null)
-            return;
-
         using (await _subscriberLock.LockAsync().AnyContext())
         {
             _logger.LogTrace("CloseSubscriptionAsync");
