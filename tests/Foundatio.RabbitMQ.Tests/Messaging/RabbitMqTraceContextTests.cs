@@ -15,7 +15,8 @@ using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
 
-public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper output) : MessageBusTestBase(output), IClassFixture<AspireFixture>
+[Collection(nameof(RabbitMqTestCollection))]
+public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper output) : MessageBusTestBase(output)
 {
     private static readonly string MessageTypeName = $"{typeof(SimpleMessageA).FullName}, {typeof(SimpleMessageA).Assembly.GetName().Name}";
     private readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
@@ -58,6 +59,7 @@ public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper 
 
         // Arrange
         using var collector = new ActivityCollector();
+        using var clientListener = ListenToClientSource("RabbitMQ.Client.Subscriber");
         var (traceParent, traceId, spanId) = CreateTraceParent();
         await using var messageBus = CreateMessageBus(o => o.AcknowledgementStrategy(AcknowledgementStrategy.Automatic));
         int deliveries = 0;
@@ -71,7 +73,11 @@ public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper 
         }, TestCancellationToken);
 
         // Act
-        await PublishRawAsync(new Dictionary<string, object?> { ["traceparent"] = Encoding.UTF8.GetBytes(traceParent) });
+        await PublishRawAsync(new Dictionary<string, object?>
+        {
+            ["traceparent"] = Encoding.UTF8.GetBytes(traceParent),
+            ["tracestate"] = Encoding.UTF8.GetBytes("vendor=value")
+        });
         var result = await retried.Task.WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);
 
         // Assert
@@ -80,7 +86,9 @@ public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper 
         Assert.Equal(traceId, result.Activity.TraceId);
         Assert.Equal(spanId, result.Activity.ParentSpanId);
         Assert.Single(result.Properties, p => String.Equals(p.Key, "traceparent", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(result.Properties.Keys, k => String.Equals(k, "TraceState", StringComparison.Ordinal));
+        var traceState = Assert.Single(result.Properties, p => String.Equals(p.Key, "tracestate", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("vendor=value", traceState.Value);
+        Assert.Equal("vendor=value", result.Activity.TraceStateString);
     }
 
     [Fact]
@@ -90,12 +98,7 @@ public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper 
 
         // Arrange
         using var collector = new ActivityCollector();
-        using var clientListener = new ActivityListener
-        {
-            ShouldListenTo = source => source.Name == "RabbitMQ.Client.Publisher",
-            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
-        };
-        ActivitySource.AddActivityListener(clientListener);
+        using var clientListener = ListenToClientSource("RabbitMQ.Client.Publisher");
         using var producer = collector.ProducerSource.StartActivity("Producer");
         Assert.NotNull(producer);
         await using var messageBus = CreateMessageBus();
@@ -109,6 +112,17 @@ public class RabbitMqTraceContextTests(AspireFixture fixture, ITestOutputHelper 
         var traceParent = Assert.Single(result.Properties, p => String.Equals(p.Key, "traceparent", StringComparison.OrdinalIgnoreCase));
         var context = AssertTraceParent(traceParent.Value, producer.TraceId);
         Assert.Equal(context.SpanId, result.Activity.ParentSpanId);
+    }
+
+    private static ActivityListener ListenToClientSource(string sourceName)
+    {
+        var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == sourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        };
+        ActivitySource.AddActivityListener(listener);
+        return listener;
     }
 
     private RabbitMQMessageBus CreateMessageBus(Action<RabbitMQMessageBusOptionsBuilder>? configure = null)
