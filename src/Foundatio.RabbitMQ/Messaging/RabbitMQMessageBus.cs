@@ -271,7 +271,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private Task OnSubscriberConnectionOnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
     {
         if (e.Initiator != ShutdownInitiator.Application && _subscription is { } subscription)
-            subscription.IsConnectionRecovering = true;
+        {
+            // The client recovers every lost connection except one the broker closed with access refused.
+            subscription.IsConnectionRecovering = e.ReplyCode != Constants.AccessRefused;
+            ScheduleResubscribe();
+        }
 
         _logger.LogInformation(e.Exception, "Subscriber shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
         return Task.CompletedTask;

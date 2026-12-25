@@ -41,7 +41,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenConsumerTimeoutCancelsConsumerUnderRunningHandler_ResumesConsuming()
+    public async Task SubscribeAsync_WhenHandlerExceedsConsumerTimeout_ResumesConsuming()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
@@ -118,6 +118,26 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
 
         // Assert
         await PublishUntilReceivedAsync(messageBus, received, "after-restart", TimeSpan.FromSeconds(90));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenBrokerClosesConnectionWithAccessRefused_ResumesConsuming()
+    {
+        // Arrange
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+        string queueName = $"recovery-refused-{Guid.NewGuid():N}";
+        var received = new ConcurrentBag<string>();
+
+        await using var messageBus = CreateDurableBus(Chaos.GetConnectionString("chaos-1"), queueName);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+        await PublishUntilReceivedAsync(messageBus, received, "before-refused", _resumeTimeout);
+
+        // Act
+        await Chaos.RefuseConsumerConnectionsAsync("chaos-1", TestCancellationToken);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
+
+        // Assert
+        await PublishUntilReceivedAsync(messageBus, received, "after-refused", _resumeTimeout);
     }
 
     [Fact]
