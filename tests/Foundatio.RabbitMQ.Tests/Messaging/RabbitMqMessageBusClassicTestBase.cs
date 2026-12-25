@@ -24,6 +24,7 @@ public abstract class RabbitMqMessageBusClassicTestBase : RabbitMqMessageBusTest
         return new RabbitMQMessageBus(o =>
         {
             o.ConnectionString(ConnectionString);
+            o.Topic(_topic);
             o.LoggerFactory(Log);
 
             config?.Invoke(o.Target);
@@ -39,6 +40,7 @@ public abstract class RabbitMqMessageBusClassicTestBase : RabbitMqMessageBusTest
 
         await using var messageBus = new RabbitMQMessageBus(o => o
             .ConnectionString(ConnectionString)
+            .Topic(_topic)
             .LoggerFactory(Log)
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic));
 
