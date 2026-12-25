@@ -5,5 +5,7 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.Testing" Version="13.6.5" />
+    <!-- Aspire.Hosting pins a version with a known vulnerability (GHSA-r5w3-c3gf-w53h). Remove once Aspire updates it. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 </Project>
