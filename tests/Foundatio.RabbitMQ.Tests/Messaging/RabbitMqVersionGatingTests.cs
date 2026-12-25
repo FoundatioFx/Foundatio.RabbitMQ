@@ -5,6 +5,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -122,5 +123,26 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
         // Assert
         await messageReceived.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("delivery-limit", receivedData);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithDelayedExchangePlugin_LogsDeprecationWarningOnce()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingDelayedConnectionString), "Delayed exchange broker not available");
+
+        // Arrange
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingDelayedConnectionString!)
+            .Topic($"delayed-deprecation-{Guid.NewGuid():N}")
+            .LoggerFactory(Log));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "first" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "second" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Single(Log.LogEntries, e => e.LogLevel == LogLevel.Warning
+            && e.Message.Contains("rabbitmq_delayed_message_exchange plugin is deprecated", StringComparison.Ordinal));
     }
 }
