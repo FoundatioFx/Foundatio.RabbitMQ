@@ -185,6 +185,51 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task PublishAsync_BeforeConnectionLossIsReported_WaitsForRecovery()
+    {
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+
+        // Arrange: hold back the shutdown event, because the client closes the connection before it raises the event.
+        var connectionLost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reportConnectionLoss = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(Chaos.GetConnectionString("chaos-1"))
+            .Topic("chaos-connection-loss-test-" + Guid.NewGuid().ToString("N")[..8])
+            .PublishRecoveryTimeout(TimeSpan.FromSeconds(30))
+            .LoggerFactory(Log)
+            .Build());
+        messageBus.OnConnected = connection => connection.ConnectionShutdownAsync += (_, e) =>
+        {
+            if (e.Initiator == ShutdownInitiator.Application)
+                return Task.CompletedTask;
+
+            connectionLost.TrySetResult();
+            return reportConnectionLoss.Task;
+        };
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+
+        try
+        {
+            await Chaos.CloseAllConnectionsAsync("chaos-1", TestCancellationToken);
+            await connectionLost.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+            // Act
+            var publishTask = messageBus.PublishAsync(new SimpleMessageA { Data = "after loss" }, cancellationToken: TestCancellationToken);
+            await Task.Delay(200, TestCancellationToken);
+            bool completedBeforeReport = publishTask.IsCompleted;
+            reportConnectionLoss.TrySetResult();
+
+            // Assert
+            await publishTask;
+            Assert.False(completedBeforeReport);
+        }
+        finally
+        {
+            reportConnectionLoss.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task PublishAsync_WithMultipleHosts_DeliversWhenOneNodeIsDown()
     {
         Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
