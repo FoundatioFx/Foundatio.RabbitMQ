@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -61,18 +62,20 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenRetryCannotBeRepublished_ReturnsMessageToQueue()
+    public async Task SubscribeAsync_WhenRetryCannotBeRepublished_ReturnsMessageToQueueAfterDelay()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
         int invocations = 0;
-        var succeeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sinceFailure = new Stopwatch();
+        var redelivered = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         await using var messageBus = new RabbitMQMessageBus(o => o
             .ConnectionString(fixture.MessagingConnectionString!)
             .Topic($"retry-topic-{Guid.NewGuid():N}")
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
             .PublishRecoveryTimeout(TimeSpan.Zero)
+            .NetworkRecoveryInterval(TimeSpan.FromSeconds(2))
             .LoggerFactory(Log));
 
         await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
@@ -80,17 +83,18 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
             if (Interlocked.Increment(ref invocations) == 1)
             {
                 messageBus.SimulatePublisherConnectionLost();
+                sinceFailure.Start();
                 throw new InvalidOperationException("Simulated handler failure");
             }
 
-            succeeded.TrySetResult();
+            redelivered.TrySetResult(sinceFailure.Elapsed);
         }, TestCancellationToken);
 
         // Act
         await messageBus.PublishAsync(new SimpleMessageA { Data = "do-not-lose-me" }, cancellationToken: TestCancellationToken);
 
         // Assert
-        await succeeded.Task.WaitAsync(_timeout, TestCancellationToken);
+        Assert.InRange(await redelivered.Task.WaitAsync(_timeout, TestCancellationToken), TimeSpan.FromSeconds(1.9), _timeout);
         Assert.Equal(2, Volatile.Read(ref invocations));
     }
 
