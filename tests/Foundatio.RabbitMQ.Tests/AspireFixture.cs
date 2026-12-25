@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Aspire.Hosting;
@@ -9,6 +10,9 @@ namespace Foundatio.RabbitMQ.Tests;
 
 public class AspireFixture : IAsyncLifetime
 {
+    private static readonly bool _isInfrastructureRequired =
+        String.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
+
     private IDistributedApplicationTestingBuilder? _builder;
     private DistributedApplication? _app;
 
@@ -29,27 +33,46 @@ public class AspireFixture : IAsyncLifetime
             _app = await _builder.BuildAsync(startup.Token);
             await _app.StartAsync(startup.Token);
 
-            await Task.WhenAll(
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("messaging", startup.Token),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("messaging-delayed", startup.Token),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-1", startup.Token),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-2", startup.Token),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-3", startup.Token));
+            bool[] isHealthy = await Task.WhenAll(
+                WaitUntilHealthyAsync(["messaging"], startup.Token),
+                WaitUntilHealthyAsync(["messaging-delayed"], startup.Token),
+                WaitUntilHealthyAsync(["chaos-1", "chaos-2", "chaos-3"], startup.Token));
 
-            MessagingConnectionString = await _app.GetConnectionStringAsync("messaging", startup.Token)
-                ?? throw new InvalidOperationException("The messaging resource did not provide a connection string.");
-            var delayedEndpoint = _app.GetEndpoint("messaging-delayed", "amqp");
-            MessagingDelayedConnectionString = $"amqp://guest:guest@{delayedEndpoint.Host}:{delayedEndpoint.Port}";
-            ChaosClusterAvailable = true;
+            if (isHealthy[0])
+                MessagingConnectionString = await _app.GetConnectionStringAsync("messaging");
+
+            if (isHealthy[1])
+            {
+                var delayedEndpoint = _app.GetEndpoint("messaging-delayed", "amqp");
+                MessagingDelayedConnectionString = $"amqp://guest:guest@{delayedEndpoint.Host}:{delayedEndpoint.Port}";
+            }
+
+            ChaosClusterAvailable = isHealthy[2];
         }
-        catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
+        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
             await DisposeAsync();
-            if (String.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase)
-                || String.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Required RabbitMQ test infrastructure did not start.", exception);
+            if (_isInfrastructureRequired)
+                throw new InvalidOperationException("Required RabbitMQ test infrastructure did not start.", ex);
 
-            Console.Error.WriteLine($"RabbitMQ test infrastructure did not start: {exception.Message}");
+            Console.Error.WriteLine($"RabbitMQ test infrastructure did not start: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Locally, a broker that does not start only skips the tests that need it. CI requires every broker.
+    /// </summary>
+    private async Task<bool> WaitUntilHealthyAsync(string[] resourceNames, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.WhenAll(resourceNames.Select(name => App.ResourceNotifications.WaitForResourceHealthyAsync(name, cancellationToken)));
+            return true;
+        }
+        catch (Exception ex) when (!_isInfrastructureRequired)
+        {
+            Console.Error.WriteLine($"Skipping tests that require {String.Join(", ", resourceNames)}: {ex.Message}");
+            return false;
         }
     }
 
