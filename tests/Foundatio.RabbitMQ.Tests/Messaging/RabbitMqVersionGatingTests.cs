@@ -5,6 +5,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -122,5 +123,50 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
         // Assert
         await messageReceived.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("delivery-limit", receivedData);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithMaxPriorityOnQuorumQueueBefore43_LogsSupportedPriorityLevels()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingDelayedConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange & Act
+        await SubscribeWithMaxPriorityAsync(fixture.MessagingDelayedConnectionString!);
+
+        // Assert
+        var warning = Assert.Single(Log.LogEntries, IsPriorityWarning);
+        Assert.Contains("supports 2 message priority levels", warning.Message);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithMaxPriorityOnQuorumQueueFrom43_DoesNotLogPriorityWarning()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange & Act
+        await SubscribeWithMaxPriorityAsync(fixture.MessagingConnectionString!);
+
+        // Assert
+        Assert.Contains(Log.LogEntries, e => e.Message.StartsWith("Connected to RabbitMQ server version 4.3", StringComparison.Ordinal));
+        Assert.DoesNotContain(Log.LogEntries, IsPriorityWarning);
+    }
+
+    private static bool IsPriorityWarning(LogEntry entry)
+    {
+        return entry.LogLevel == LogLevel.Warning && entry.Message.Contains("priority", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task SubscribeWithMaxPriorityAsync(string connectionString)
+    {
+        string topic = $"versiongate-priority-{Guid.NewGuid():N}";
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(connectionString)
+            .Topic(topic)
+            .SubscriptionQueueName($"{topic}-queue")
+            .UseQuorumQueues()
+            .UseMessagePriority()
+            .LoggerFactory(Log));
+
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken);
     }
 }
