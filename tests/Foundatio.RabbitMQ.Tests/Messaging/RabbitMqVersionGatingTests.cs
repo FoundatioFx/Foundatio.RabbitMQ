@@ -143,7 +143,10 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
     {
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
 
-        // Arrange & Act
+        // Arrange
+        Log.SetLogLevel<RabbitMQMessageBus>(LogLevel.Debug);
+
+        // Act
         await SubscribeWithMaxPriorityAsync(fixture.MessagingConnectionString!);
 
         // Assert
