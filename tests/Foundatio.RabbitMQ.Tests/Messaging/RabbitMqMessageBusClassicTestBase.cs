@@ -18,11 +18,11 @@ public abstract class RabbitMqMessageBusClassicTestBase : RabbitMqMessageBusTest
 
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
-        if (string.IsNullOrEmpty(ConnectionString))
-            return null;
+        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
 
         return new RabbitMQMessageBus(o =>
         {
+            o.Topic(_topic);
             o.ConnectionString(ConnectionString);
             o.LoggerFactory(Log);
 
