@@ -1,8 +1,8 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Aspire.Hosting;
-using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Testing;
 using Xunit;
 
@@ -10,81 +10,91 @@ namespace Foundatio.RabbitMQ.Tests;
 
 public class AspireFixture : IAsyncLifetime
 {
-    private static readonly Lazy<Task<DistributedApplication?>> SharedApp = new(StartAppAsync, LazyThreadSafetyMode.ExecutionAndPublication);
+    private static readonly bool _isInfrastructureRequired =
+        String.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
 
+    private IDistributedApplicationTestingBuilder? _builder;
     private DistributedApplication? _app;
-    public DistributedApplication App => _app ?? throw new InvalidOperationException("Fixture not initialized - Aspire AppHost failed to start");
+
+    internal string ContainerPrefix { get; } = $"foundatio-test-{Guid.NewGuid():N}";
+    public DistributedApplication App => _app ?? throw new InvalidOperationException("RabbitMQ test infrastructure is not initialized.");
     public string? MessagingConnectionString { get; private set; }
     public string? MessagingDelayedConnectionString { get; private set; }
     public bool ChaosClusterAvailable { get; private set; }
-    public bool IsAvailable => _app is not null && MessagingConnectionString is not null;
+    public bool IsAvailable => MessagingConnectionString is not null;
 
     public async ValueTask InitializeAsync()
     {
-        _app = await SharedApp.Value;
-        if (_app is null)
-            return;
-
-        MessagingConnectionString = await _app.GetConnectionStringAsync("messaging");
-        if (MessagingConnectionString is null)
-            return;
-
         try
         {
-            await _app.ResourceNotifications.WaitForResourceAsync(
-                "messaging-delayed", KnownResourceStates.Running)
-                .WaitAsync(TimeSpan.FromSeconds(60));
+            using var startup = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            _builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.Foundatio_RabbitMQ_AppHost>(
+                [$"--RabbitMQ:TestContainerPrefix={ContainerPrefix}"], startup.Token);
+            _app = await _builder.BuildAsync(startup.Token);
+            await _app.StartAsync(startup.Token);
 
-            var delayedEndpoint = _app.GetEndpoint("messaging-delayed", "amqp");
-            MessagingDelayedConnectionString = $"amqp://guest:guest@{delayedEndpoint.Host}:{delayedEndpoint.Port}";
+            bool[] isHealthy = await Task.WhenAll(
+                WaitUntilHealthyAsync(["messaging"], startup.Token),
+                WaitUntilHealthyAsync(["messaging-delayed"], startup.Token),
+                WaitUntilHealthyAsync(["chaos-1", "chaos-2", "chaos-3"], startup.Token));
+
+            if (isHealthy[0])
+                MessagingConnectionString = await _app.GetConnectionStringAsync("messaging");
+
+            if (isHealthy[1])
+            {
+                var delayedEndpoint = _app.GetEndpoint("messaging-delayed", "amqp");
+                MessagingDelayedConnectionString = $"amqp://guest:guest@{delayedEndpoint.Host}:{delayedEndpoint.Port}";
+            }
+
+            ChaosClusterAvailable = isHealthy[2];
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
-            MessagingDelayedConnectionString = null;
-        }
+            await DisposeAsync();
+            if (_isInfrastructureRequired)
+                throw new InvalidOperationException("Required RabbitMQ test infrastructure did not start.", ex);
 
-        try
-        {
-            await Task.WhenAll(
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-1")
-                    .WaitAsync(TimeSpan.FromSeconds(30)),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-2")
-                    .WaitAsync(TimeSpan.FromSeconds(30)),
-                _app.ResourceNotifications.WaitForResourceHealthyAsync("chaos-3")
-                    .WaitAsync(TimeSpan.FromSeconds(30))
-            );
-            ChaosClusterAvailable = true;
-        }
-        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
-        {
-            ChaosClusterAvailable = false;
+            Console.Error.WriteLine($"RabbitMQ test infrastructure did not start: {ex.Message}");
         }
     }
 
-    private static async Task<DistributedApplication?> StartAppAsync()
+    /// <summary>
+    /// Locally, a broker that does not start only skips the tests that need it. CI requires every broker.
+    /// </summary>
+    private async Task<bool> WaitUntilHealthyAsync(string[] resourceNames, CancellationToken cancellationToken)
     {
         try
         {
-            var appHost = await DistributedApplicationTestingBuilder
-                .CreateAsync<Projects.Foundatio_RabbitMQ_AppHost>()
-                .WaitAsync(TimeSpan.FromMinutes(5));
-
-            var app = await appHost.BuildAsync()
-                .WaitAsync(TimeSpan.FromMinutes(1));
-
-            using var startCts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            await app.StartAsync(startCts.Token);
-
-            await app.ResourceNotifications.WaitForResourceHealthyAsync("messaging")
-                .WaitAsync(TimeSpan.FromSeconds(120));
-
-            return app;
+            await Task.WhenAll(resourceNames.Select(name => App.ResourceNotifications.WaitForResourceHealthyAsync(name, cancellationToken)));
+            return true;
         }
-        catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+        catch (Exception ex) when (!_isInfrastructureRequired)
         {
-            return null;
+            Console.Error.WriteLine($"Skipping tests that require {String.Join(", ", resourceNames)}: {ex.Message}");
+            return false;
         }
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public async ValueTask DisposeAsync()
+    {
+        var app = _app;
+        var builder = _builder;
+        _app = null;
+        _builder = null;
+        MessagingConnectionString = null;
+        MessagingDelayedConnectionString = null;
+        ChaosClusterAvailable = false;
+
+        try
+        {
+            if (app is not null)
+                await app.DisposeAsync();
+        }
+        finally
+        {
+            if (builder is not null)
+                await builder.DisposeAsync();
+        }
+    }
 }

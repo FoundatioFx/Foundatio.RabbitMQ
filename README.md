@@ -69,6 +69,10 @@ Foundatio.RabbitMQ supports delayed message delivery via the `DeliveryDelay` opt
 2. **RabbitMQ < 4.3 without plugin**: Falls back to an in-memory delay scheduler provided by `MessageBusBase`. Messages are held in process memory and delivered after the delay. **This is not durable** -- delayed messages are lost if the process restarts.
 3. **When the RabbitMQ server version is detected as >= 4.3**: The plugin probe is skipped (the plugin depends on Mnesia, which was removed in 4.3), and the in-memory fallback is used automatically. If the server version cannot be determined from `ServerProperties["version"]`, the probe may still be attempted before falling back.
 
+**Requiring a durable delay:**
+
+The in-memory fallback returns successfully from `PublishAsync`, so a delayed message can be lost without an error. Call `.RequireDurableDelayedDelivery()` on the options builder to reject those publishes instead: a publish with a `DeliveryDelay` then throws `MessageBusException` wherever the in-memory fallback would otherwise be used (cases 2 and 3 above), and nothing is scheduled in memory. Publishes without a delay are not affected, and the option is off by default. It only controls where the delay is held; it does not turn on publisher confirms.
+
 **Migration guidance:**
 
 The `rabbitmq_delayed_message_exchange` plugin is [archived and no longer maintained](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/). RabbitMQ 4.3 removes Mnesia, making the plugin incompatible. If you rely on delayed messages:
@@ -170,6 +174,8 @@ Or add to your `NuGet.config`:
 Contributions are welcome! Please feel free to submit a Pull Request. See our [documentation](https://foundatio.dev) for development guidelines.
 
 **Development Setup:**
+
+To run the integration suite locally, start Docker and build the delayed-exchange image from the repository root with `docker build -t foundatiorabbitmq-rabbitmq-delayed:latest build`.
 
 1. Clone the repository
 2. Open `Foundatio.RabbitMQ.slnx` in Visual Studio or VS Code

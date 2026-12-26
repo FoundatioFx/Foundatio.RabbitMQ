@@ -92,6 +92,19 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     public bool PublisherConfirmsEnabled { get; set; }
 
     /// <summary>
+    /// When true, a publish with a <see cref="MessageOptions.DeliveryDelay"/> throws a <see cref="MessageBusException"/>
+    /// when the broker cannot hold the message for the delay, instead of scheduling it in process memory.
+    /// The broker holds delays through the rabbitmq_delayed_message_exchange plugin, which does not work on RabbitMQ 4.3+.
+    /// When false, such a publish is scheduled in process memory: PublishAsync returns successfully and the
+    /// message is lost if the process stops before the delay elapses.
+    /// Publishes without a delay are not affected.
+    /// This option only controls where the delay is held. It does not enable publisher confirms
+    /// (see <see cref="PublisherConfirmsEnabled"/>) or make the exchange and messages durable (see <see cref="IsDurable"/>).
+    /// Default: false (in-memory scheduling for backward compatibility).
+    /// </summary>
+    public bool RequireDurableDelayedDelivery { get; set; }
+
+    /// <summary>
     /// Maximum time each publish attempt will wait for connection recovery before failing.
     /// During a transient connection drop, publishes suspend (rather than failing immediately)
     /// and resume automatically when the connection recovers.
@@ -317,6 +330,19 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
     public RabbitMQMessageBusOptionsBuilder PublisherConfirmsEnabled(bool enabled = true)
     {
         Target.PublisherConfirmsEnabled = enabled;
+        return this;
+    }
+
+    /// <summary>
+    /// Requires the broker to hold delayed messages. When enabled, a publish with a DeliveryDelay throws a
+    /// MessageBusException if the broker cannot hold the delay (RabbitMQ 4.3+, or the
+    /// rabbitmq_delayed_message_exchange plugin is unavailable) instead of scheduling the message in process memory.
+    /// </summary>
+    /// <param name="enabled">Whether to require broker-held delays. Default: true.</param>
+    /// <returns>The builder instance for method chaining.</returns>
+    public RabbitMQMessageBusOptionsBuilder RequireDurableDelayedDelivery(bool enabled = true)
+    {
+        Target.RequireDurableDelayedDelivery = enabled;
         return this;
     }
 
