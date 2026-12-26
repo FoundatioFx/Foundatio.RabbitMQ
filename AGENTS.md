@@ -41,6 +41,8 @@ src
 tests
 └── Foundatio.RabbitMQ.Tests          # Unit and integration tests
 samples                               # Sample applications
+benchmarks
+└── Foundatio.RabbitMQ.Benchmarks     # Throughput benchmark, run by hand (see its README)
 ```
 
 ## Coding Standards
