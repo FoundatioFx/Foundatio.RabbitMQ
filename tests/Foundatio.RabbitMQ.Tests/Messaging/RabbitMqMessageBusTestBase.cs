@@ -301,9 +301,10 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
                 .SubscriptionQueueName($"{topic}-queue")
                 .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
                 .PublisherConfirmsEnabled(true)
+                .UseMessagePriority()
                 .PrefetchCount(1)
                 .LoggerFactory(Log);
-            return UsesQuorumQueues ? options.UseQuorumQueues() : options.UseMessagePriority();
+            return UsesQuorumQueues ? options.UseQuorumQueues() : options;
         });
         var received = new ConcurrentQueue<string>();
         var remaining = new AsyncCountdownEvent(4);
