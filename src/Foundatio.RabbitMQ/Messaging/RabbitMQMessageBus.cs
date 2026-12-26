@@ -34,6 +34,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private volatile IChannel? _subscriberChannel;
     private AsyncEventingBasicConsumer? _consumer;
     private bool? _delayedExchangePluginEnabled;
+    private string? _delayedExchangeDeclareError;
     private Version? _serverVersion;
     private readonly bool _isQuorumQueue;
     private volatile bool _isPublisherBlocked;
@@ -599,6 +600,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         byte[] data = SerializeMessageBody(messageType, message);
 
+        if (_options.RequireDurableDelayedDelivery && options.DeliveryDelay.HasValue && options.DeliveryDelay.Value > TimeSpan.Zero)
+            await ThrowIfBrokerCannotHoldDelayAsync(messageType, cancellationToken).AnyContext();
+
         // if the RabbitMQ plugin is not available, then use the base class delay mechanism
         if (_delayedExchangePluginEnabled is false && options.DeliveryDelay.HasValue && options.DeliveryDelay.Value > TimeSpan.Zero)
         {
@@ -702,6 +706,27 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Version.TryParse(Encoding.UTF8.GetString(bytes), out var version) ? version : null;
     }
 
+    private async ValueTask ThrowIfBrokerCannotHoldDelayAsync(string messageType, CancellationToken cancellationToken)
+    {
+        // The first publish exposes the publisher channel before it has detected the delayed exchange.
+        // It holds the lock until it has, so taking the lock once waits for the detection to finish.
+        if (_delayedExchangePluginEnabled is null)
+            (await _lock.LockAsync(cancellationToken).AnyContext()).Dispose();
+
+        if (_delayedExchangePluginEnabled is true)
+            return;
+
+        var (reason, remedy) = _serverVersion is not null && _serverVersion >= _delayedExchangePluginIncompatibleVersion
+            ? ($"the rabbitmq_delayed_message_exchange plugin does not work on RabbitMQ {_serverVersion}",
+                "Schedule the message with a durable scheduler of your own")
+            : ($"the delayed exchange of the rabbitmq_delayed_message_exchange plugin is not available ({_delayedExchangeDeclareError ?? "its detection did not complete"})",
+                "Enable the plugin (RabbitMQ versions before 4.3 only) or resolve that error, schedule the message with a durable scheduler of your own");
+
+        throw new MessageBusException(
+            $"Cannot publish delayed message '{messageType}': {nameof(RabbitMQMessageBusOptions.RequireDurableDelayedDelivery)} is enabled and {reason}. " +
+            $"{remedy}, or disable {nameof(RabbitMQMessageBusOptions.RequireDurableDelayedDelivery)} to schedule the message in process memory, where it is lost if the process stops before the delay elapses.");
+    }
+
     /// <summary>
     /// Attempts to create the delayed exchange. On RabbitMQ 4.3+ the probe is skipped because the
     /// rabbitmq_delayed_message_exchange plugin depends on Mnesia which was removed. When the server
@@ -719,9 +744,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         if (_serverVersion is not null && _serverVersion >= _delayedExchangePluginIncompatibleVersion)
         {
-            _logger.LogWarning(
-                "The rabbitmq_delayed_message_exchange plugin is incompatible with RabbitMQ {ServerVersion} (Mnesia removed). Delayed messages will be scheduled in-memory. Support for this plugin will be removed in a future version",
-                _serverVersion);
+            if (_options.RequireDurableDelayedDelivery)
+                _logger.LogWarning(
+                    "The rabbitmq_delayed_message_exchange plugin is incompatible with RabbitMQ {ServerVersion} (Mnesia removed). Delayed publishes will fail because RequireDurableDelayedDelivery is enabled",
+                    _serverVersion);
+            else
+                _logger.LogWarning(
+                    "The rabbitmq_delayed_message_exchange plugin is incompatible with RabbitMQ {ServerVersion} (Mnesia removed). Delayed messages will be scheduled in-memory. Support for this plugin will be removed in a future version",
+                    _serverVersion);
             _delayedExchangePluginEnabled = false;
             return null;
         }
@@ -744,6 +774,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 ex.ShutdownReason?.ReplyCode,
                 ex.ShutdownReason?.ReplyText,
                 ex.Message);
+            _delayedExchangeDeclareError = ex.ShutdownReason?.ReplyText ?? ex.Message;
             success = false;
         }
 
