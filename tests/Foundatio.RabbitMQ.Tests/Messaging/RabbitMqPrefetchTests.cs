@@ -20,7 +20,7 @@ public class RabbitMqPrefetchTests(AspireFixture fixture, ITestOutputHelper outp
         var options = new RabbitMQMessageBusOptionsBuilder().Build();
 
         // Assert
-        Assert.Equal(16, options.PrefetchCount);
+        Assert.Equal(100, options.PrefetchCount);
     }
 
     [Theory]
