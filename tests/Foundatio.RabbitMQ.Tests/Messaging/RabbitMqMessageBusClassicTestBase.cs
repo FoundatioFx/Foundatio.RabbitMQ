@@ -39,6 +39,7 @@ public abstract class RabbitMqMessageBusClassicTestBase : RabbitMqMessageBusTest
 
         await using var messageBus = new RabbitMQMessageBus(o => o
             .ConnectionString(ConnectionString)
+            .Topic(_topic)
             .LoggerFactory(Log)
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic));
 
