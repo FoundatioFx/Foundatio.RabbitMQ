@@ -303,7 +303,8 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
         }
         finally
         {
-            await Chaos.ClearMemoryAlarmAsync("chaos-1", TestCancellationToken);
+            using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await Chaos.ClearMemoryAlarmAsync("chaos-1", restore.Token);
         }
     }
 

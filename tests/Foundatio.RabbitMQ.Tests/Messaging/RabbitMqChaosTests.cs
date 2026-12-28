@@ -125,6 +125,7 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
         {
             await Chaos.FillDiskAsync("chaos-2", TestCancellationToken);
             await Chaos.WaitForAlarmActiveAsync("chaos-2", TimeSpan.FromSeconds(10), TestCancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
         }
         finally
         {
@@ -132,6 +133,8 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
             await Chaos.ClearDiskAsync("chaos-2", restore.Token);
             await Chaos.WaitForAlarmClearedAsync("chaos-2", TimeSpan.FromSeconds(10), restore.Token);
         }
+
+        await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
 
         await messageBus.PublishAsync(new SimpleMessageA { Data = "after-recovery" }, cancellationToken: TestCancellationToken);
         await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);

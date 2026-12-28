@@ -14,9 +14,10 @@ namespace Foundatio.RabbitMQ.Tests.Messaging;
 
 public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestOutputHelper output) : MessageBusTestBase(output)
 {
-    protected readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
+    private readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
     protected readonly string ConnectionString = connectionString;
     protected virtual bool UsesQuorumQueues => true;
+    protected virtual bool UsesDelayedExchange => false;
 
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
@@ -24,7 +25,6 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
 
         return new RabbitMQMessageBus(o =>
         {
-            o.Topic(_topic);
             o.SubscriptionQueueName($"{_topic}_{Guid.NewGuid():N}");
             o.ConnectionString(ConnectionString);
             o.UseQuorumQueues();
@@ -188,9 +188,26 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     }
 
     [Fact]
-    public override Task PublishAsync_WithDelayedMessageAndDisposeBeforeDelivery_DiscardsMessageAsync()
+    public override async Task PublishAsync_WithDelayedMessageAndDisposeBeforeDelivery_DiscardsMessageAsync()
     {
-        return base.PublishAsync_WithDelayedMessageAndDisposeBeforeDelivery_DiscardsMessageAsync();
+        if (!UsesDelayedExchange)
+        {
+            await base.PublishAsync_WithDelayedMessageAndDisposeBeforeDelivery_DiscardsMessageAsync();
+            return;
+        }
+
+        // The delayed exchange plugin holds the message in the broker, so disposing the publisher does not discard it.
+        // Receive it here, otherwise it is delivered to whichever test subscribes next.
+        await using (var publisher = GetMessageBus()!)
+        {
+            await publisher.PublishAsync(new SimpleMessageA { Data = "delayed" },
+                new MessageOptions { DeliveryDelay = TimeSpan.FromSeconds(1) }, TestCancellationToken);
+        }
+
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var subscriber = GetMessageBus()!;
+        await subscriber.SubscribeAsync<SimpleMessageA>(message => received.TrySetResult(message.Data!), TestCancellationToken);
+        Assert.Equal("delayed", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken));
     }
 
     [Fact]
