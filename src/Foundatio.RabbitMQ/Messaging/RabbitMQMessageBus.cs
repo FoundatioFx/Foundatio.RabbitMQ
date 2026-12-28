@@ -349,6 +349,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _logger.LogTrace("OnMessageAsync({MessageId})", envelope.BasicProperties.MessageId);
 
+        if (_options.DeadLetterUnreadableMessages && CanSettle(subscriberChannel, envelope) && IsUnreadable(ConvertToMessage(envelope)))
+        {
+            _logger.LogError("Rejecting message ({MessageId}) because its body can't be read as {MessageType}",
+                envelope.BasicProperties.MessageId, envelope.BasicProperties.Type);
+            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
+            return;
+        }
+
         if (_subscribers.IsEmpty)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
@@ -383,6 +391,16 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             if (CanSettle(subscriberChannel, envelope))
                 await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
         }
+    }
+
+    /// <summary>
+    /// The base class skips subscribers whose message body can't be deserialized and reports the message as handled.
+    /// Subscribers to <see cref="IMessage"/> and <see cref="IMessage{T}"/> are called anyway and can read the raw data.
+    /// </summary>
+    private bool IsUnreadable(IMessage message)
+    {
+        return GetMessageSubscribers(message).Any(s => s.Type != typeof(IMessage) && s.GenericType is null)
+            && message.GetBody() is null;
     }
 
     private bool CanSettle(IChannel channel, BasicDeliverEventArgs envelope)
