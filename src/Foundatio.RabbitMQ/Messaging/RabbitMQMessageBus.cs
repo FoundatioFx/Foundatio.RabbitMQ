@@ -687,7 +687,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private Task OnPublisherChannelShutdownAsync(object sender, ShutdownEventArgs e)
     {
         // A lost connection also closes the channel, which the connection's shutdown handler reports.
-        if (e.Initiator == ShutdownInitiator.Application || _publisherConnection is not { IsOpen: true })
+        if (e.Initiator is ShutdownInitiator.Application || _publisherConnection is not { IsOpen: true })
             return Task.CompletedTask;
 
         _logger.LogError("Publisher channel was closed by the broker ({ReplyCode} {ReplyText}). The message that caused this was not delivered; PublishAsync only throws for it with PublisherConfirmsEnabled()", e.ReplyCode, e.ReplyText);

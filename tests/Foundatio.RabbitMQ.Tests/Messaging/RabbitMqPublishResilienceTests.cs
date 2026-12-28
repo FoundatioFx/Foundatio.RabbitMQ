@@ -281,7 +281,7 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
         await messageBus.PublishAsync(new SimpleMessageA { Data = new string('x', 17 * 1024 * 1024) }, cancellationToken: TestCancellationToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
-        while (CountErrors() == 0 && !deadline.IsCancellationRequested)
+        while (CountErrors() is 0 && !deadline.IsCancellationRequested)
             await Task.Delay(20, TestCancellationToken);
 
         // Assert
@@ -289,7 +289,7 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
         await messageBus.PublishAsync(new SimpleMessageA { Data = "after" }, cancellationToken: TestCancellationToken);
         Assert.Equal(1, CountErrors());
 
-        int CountErrors() => Log.LogEntries.ToArray().Count(e => e.LogLevel == LogLevel.Error && e.Message.Contains("PRECONDITION_FAILED"));
+        int CountErrors() => Log.LogEntries.ToArray().Count(e => e.LogLevel is LogLevel.Error && e.Message.Contains("PRECONDITION_FAILED"));
     }
 
     private Task<string> ReadAsync(Channel<string> received)
