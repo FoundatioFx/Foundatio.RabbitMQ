@@ -198,15 +198,16 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
 
         // The delayed exchange plugin holds the message in the broker, so disposing the publisher does not discard it.
         // Receive it here, otherwise it is delivered to whichever test subscribes next.
+        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var subscriber = GetMessageBus()!;
+        await subscriber.SubscribeAsync<SimpleMessageA>(message => received.TrySetResult(message.Data!), TestCancellationToken);
+
         await using (var publisher = GetMessageBus()!)
         {
             await publisher.PublishAsync(new SimpleMessageA { Data = "delayed" },
                 new MessageOptions { DeliveryDelay = TimeSpan.FromSeconds(1) }, TestCancellationToken);
         }
 
-        var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var subscriber = GetMessageBus()!;
-        await subscriber.SubscribeAsync<SimpleMessageA>(message => received.TrySetResult(message.Data!), TestCancellationToken);
         Assert.Equal("delayed", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken));
     }
 
