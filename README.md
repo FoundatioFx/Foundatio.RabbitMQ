@@ -120,6 +120,7 @@ Every handler on the message bus that matches the message runs again, including 
 
 When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` or a policy, and drops it when there is none. Configure a dead-letter exchange for every queue whose messages must not be lost.
 
+- The message bus doesn't create the dead-letter exchange. If the one set with `DeadLetterExchange(...)` is missing, subscribing logs an error. Until it exists, the broker drops dead-lettered messages silently, unless the strategy is `AtLeastOnce`.
 - Don't route the dead-letter exchange back to the same topic: every message that keeps failing then loops forever, because RabbitMQ doesn't break dead-letter cycles for rejected messages.
 - A message whose body can't be deserialized is logged and acknowledged without calling the handler, so it is neither retried nor dead-lettered.
 
