@@ -156,7 +156,7 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
 
     private static bool IsPriorityWarning(LogEntry entry)
     {
-        return entry.LogLevel == LogLevel.Warning && entry.Message.Contains("priority", StringComparison.OrdinalIgnoreCase);
+        return entry.LogLevel is LogLevel.Warning && entry.Message.Contains("priority", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task SubscribeWithMaxPriorityAsync(string connectionString)
