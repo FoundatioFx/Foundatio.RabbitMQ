@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
@@ -234,6 +235,65 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await Task.Delay(TimeSpan.FromSeconds(4), TestCancellationToken);
         Assert.Equal(2, messageBus.ConnectionAttempts);
         await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task SubscribeAsync_WithUnreadableMessage_DeadLettersItOnlyWhenEnabled(bool deadLetterUnreadableMessages, bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string topic = $"unreadable-topic-{Guid.NewGuid():N}";
+        string deadLetterExchange = $"{topic}-dead";
+        var received = new ConcurrentQueue<string>();
+        var lastReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(
+            new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), TestCancellationToken);
+        await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, autoDelete: true, cancellationToken: TestCancellationToken);
+        string deadLetterQueue = (await channel.QueueDeclareAsync(cancellationToken: TestCancellationToken)).QueueName;
+        await channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, String.Empty, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = new RabbitMQMessageBus(o =>
+        {
+            o.ConnectionString(fixture.MessagingConnectionString!)
+                .Topic(topic)
+                .SubscriptionQueueName($"unreadable-queue-{Guid.NewGuid():N}")
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .DeadLetterExchange(deadLetterExchange)
+                .DeadLetterUnreadableMessages(deadLetterUnreadableMessages)
+                .LoggerFactory(Log);
+
+            return useQuorumQueue ? o.UseQuorumQueues() : o;
+        });
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            received.Enqueue(m.Data!);
+            lastReceived.TrySetResult();
+        }, TestCancellationToken);
+
+        // Act
+        var properties = new BasicProperties { MessageId = "unreadable", Type = typeof(SimpleMessageA).AssemblyQualifiedName };
+        await channel.BasicPublishAsync(topic, String.Empty, mandatory: true, properties, Encoding.UTF8.GetBytes("{ not json"), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "readable" }, cancellationToken: TestCancellationToken);
+        await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(["readable"], received);
+        BasicGetResult? deadLettered = null;
+        for (int i = 0; i < 20 && deadLettered is null; i++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TestCancellationToken);
+            deadLettered = await channel.BasicGetAsync(deadLetterQueue, autoAck: true, TestCancellationToken);
+        }
+
+        Assert.Equal(deadLetterUnreadableMessages ? "unreadable" : null, deadLettered?.BasicProperties.MessageId);
     }
 
     private InterceptedMessageBus CreateInterceptedBus(string queueName,
