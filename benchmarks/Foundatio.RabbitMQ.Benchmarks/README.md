@@ -62,7 +62,7 @@ Every scenario creates its own exchange and queue and deletes them afterwards. Q
 
 - The clock starts before the first publish and stops when the queue holds every message of the run. Without confirms `PublishAsync` returns before the broker has the message, so stopping at the last return would count messages that are still in a buffer.
 - Latency is the time one `PublishAsync` call takes to return. With confirms that includes waiting for the other publishers and for the broker's confirm. Without confirms it is only the time to hand the message to the client library.
-- Durable on means a durable exchange, a durable queue and persistent messages (`IsDurable(true)`, the default). Durable off means none of the three.
+- Durable on means a durable exchange, a durable queue and persistent messages (`IsDurable(true)`, the default). Durable off means none of the three; the queue is then exclusive to the harness, because RabbitMQ 4.3+ refuses other non-durable queues.
 - The payload is the size of the serialized message body.
 
 **Consume.** The queue is filled with 200-byte messages first. Then a new `RabbitMQMessageBus` subscribes with one handler. The exchange and queue are durable.

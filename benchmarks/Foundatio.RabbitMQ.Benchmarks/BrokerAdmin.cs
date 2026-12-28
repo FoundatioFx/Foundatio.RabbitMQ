@@ -65,10 +65,11 @@ internal sealed class BrokerAdmin : IAsyncDisposable
 
     /// <summary>
     /// Declares a classic queue that outlives its consumers and binds it to the exchange.
+    /// A queue that is not durable is exclusive to this connection, because RabbitMQ 4.3+ refuses any other kind. Publishers still reach it through the exchange.
     /// </summary>
     public async Task DeclareQueueAsync(string queue, string exchange, bool durable)
     {
-        await _channel.QueueDeclareAsync(queue, durable, exclusive: false, autoDelete: false);
+        await _channel.QueueDeclareAsync(queue, durable, exclusive: !durable, autoDelete: false);
         await _channel.QueueBindAsync(queue, exchange, routingKey: String.Empty);
     }
 
