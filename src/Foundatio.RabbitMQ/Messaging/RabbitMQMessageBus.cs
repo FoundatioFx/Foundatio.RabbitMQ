@@ -180,7 +180,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private void ScheduleResubscribe()
     {
-        if (!NeedsResubscribe || Interlocked.Exchange(ref _isResubscribing, 1) == 1)
+        if (!NeedsResubscribe || Interlocked.Exchange(ref _isResubscribing, 1) is 1)
             return;
 
         _ = Task.Run(ResubscribeAsync);
@@ -211,7 +211,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     var level = stopwatch.Elapsed > TimeSpan.FromMinutes(1) ? LogLevel.Error : LogLevel.Warning;
-                    _logger.Log(level, ex, "Unable to resubscribe (attempt {Attempt}); retrying in about {Delay:g}", attempt, delay);
+                    _logger.Log(level, ex, "Unable to resubscribe (attempt {Attempt}); retrying in about {Delay:g}: {Message}", attempt, delay, ex.Message);
                     stale = null;
                 }
 
@@ -221,7 +221,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (Exception ex) when (IsDisposed)
         {
-            _logger.LogTrace(ex, "Stopped resubscribing because the message bus was disposed");
+            _logger.LogTrace(ex, "Stopped resubscribing because the message bus was disposed: {Message}", ex.Message);
         }
         finally
         {
@@ -269,10 +269,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private Task OnSubscriberConnectionOnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
     {
-        if (e.Initiator != ShutdownInitiator.Application && _subscription is { } subscription)
+        if (e.Initiator is not ShutdownInitiator.Application && _subscription is { } subscription)
         {
             // The client recovers every lost connection except one the broker closed with access refused.
-            subscription.IsConnectionRecovering = e.ReplyCode != Constants.AccessRefused;
+            subscription.IsConnectionRecovering = e.ReplyCode is not Constants.AccessRefused;
             ScheduleResubscribe();
         }
 
@@ -322,7 +322,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private Task OnSubscriberChannelShutdownAsync(object sender, ShutdownEventArgs e)
     {
-        if (e.Initiator == ShutdownInitiator.Application || _subscription is not { Connection.IsOpen: true })
+        if (e.Initiator is ShutdownInitiator.Application || _subscription is not { Connection.IsOpen: true })
             return Task.CompletedTask;
 
         _logger.LogWarning("Subscriber channel was closed by the broker ({ReplyCode} {ReplyText}); resubscribing", e.ReplyCode, e.ReplyText);
@@ -423,7 +423,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private bool CanSettle(IChannel channel, BasicDeliverEventArgs envelope)
     {
-        if (_options.AcknowledgementStrategy != AcknowledgementStrategy.Automatic)
+        if (_options.AcknowledgementStrategy is not AcknowledgementStrategy.Automatic)
             return false;
 
         // Once disposal starts, messages are no longer passed to handlers, so acknowledging one could lose it.
@@ -1006,7 +1006,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Unable to close the stale subscriber connection");
+            _logger.LogDebug(ex, "Unable to close the stale subscriber connection: {Message}", ex.Message);
         }
     }
 
