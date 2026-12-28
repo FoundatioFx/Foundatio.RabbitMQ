@@ -28,6 +28,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncLock _subscriberLock = new();
+    private readonly Lock _registrationLock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
     private readonly ConnectionFactory _factory;
     private readonly List<AmqpTcpEndpoint> _endpoints;
@@ -91,6 +92,36 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         await CloseSubscriptionAsync().AnyContext();
 
         _publisherReady.Set();
+    }
+
+    /// <summary>
+    /// Removes the subscriber again when the subscription can't be set up. The caller gets the exception and may try again,
+    /// and the handler of the failed attempt would then receive every message as well.
+    /// </summary>
+    protected override async Task SubscribeImplAsync<T>(Func<T, CancellationToken, Task> handler, CancellationToken cancellationToken)
+    {
+        Task registration;
+        string? subscriberId;
+        lock (_registrationLock)
+        {
+            // The base class doesn't return the subscriber it adds.
+            var existingIds = _subscribers.Keys.ToHashSet();
+            registration = base.SubscribeImplAsync(handler, cancellationToken);
+            subscriberId = _subscribers.Keys.FirstOrDefault(id => !existingIds.Contains(id));
+        }
+
+        try
+        {
+            await registration.AnyContext();
+            await EnsureTopicSubscriptionAsync(DisposedCancellationToken).AnyContext();
+        }
+        catch
+        {
+            if (subscriberId is not null)
+                _subscribers.TryRemove(subscriberId, out _);
+
+            throw;
+        }
     }
 
     protected override async Task EnsureTopicSubscriptionAsync(CancellationToken cancellationToken)
