@@ -349,14 +349,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _logger.LogTrace("OnMessageAsync({MessageId})", envelope.BasicProperties.MessageId);
 
-        if (_options.DeadLetterUnreadableMessages && CanSettle(subscriberChannel, envelope) && IsUnreadable(ConvertToMessage(envelope)))
-        {
-            _logger.LogError("Rejecting message ({MessageId}) because its body can't be read as {MessageType}",
-                envelope.BasicProperties.MessageId, envelope.BasicProperties.Type);
-            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
-            return;
-        }
-
         if (_subscribers.IsEmpty)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
@@ -369,6 +361,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         try
         {
             var message = ConvertToMessage(envelope);
+            if (_options.DeadLetterUnreadableMessages && CanSettle(subscriberChannel, envelope) && IsUnreadable(message))
+            {
+                _logger.LogError("Rejecting message ({MessageId}) because its body can't be read as {MessageType}",
+                    envelope.BasicProperties.MessageId, envelope.BasicProperties.Type);
+                await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
+                return;
+            }
+
             await SendMessageToSubscribersAsync(message).AnyContext();
 
             if (CanSettle(subscriberChannel, envelope))
