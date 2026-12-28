@@ -1,5 +1,3 @@
-using Projects;
-
 var builder = DistributedApplication.CreateBuilder(args);
 string? testContainerPrefix = builder.Configuration["RabbitMQ:TestContainerPrefix"];
 
@@ -57,7 +55,7 @@ var chaos1Amqp = chaosNodes[0].GetEndpoint("amqp");
 var chaos2Amqp = chaosNodes[1].GetEndpoint("amqp");
 var chaos3Amqp = chaosNodes[2].GetEndpoint("amqp");
 
-builder.AddProject<Foundatio_RabbitMQ_Publish>("publisher")
+builder.AddDotnetProject("publisher", "../../samples/Foundatio.RabbitMQ.Publish/Foundatio.RabbitMQ.Publish.csproj")
     .WaitFor(chaosNodes[0])
     .WaitFor(chaosNodes[1])
     .WaitFor(chaosNodes[2])
@@ -70,7 +68,7 @@ builder.AddProject<Foundatio_RabbitMQ_Publish>("publisher")
             ReferenceExpression.Create($"{chaos1Amqp.Property(EndpointProperty.Host)}:{chaos1Amqp.Property(EndpointProperty.Port)},{chaos2Amqp.Property(EndpointProperty.Host)}:{chaos2Amqp.Property(EndpointProperty.Port)},{chaos3Amqp.Property(EndpointProperty.Host)}:{chaos3Amqp.Property(EndpointProperty.Port)}");
     });
 
-builder.AddProject<Foundatio_RabbitMQ_Subscribe>("subscriber")
+builder.AddDotnetProject("subscriber", "../../samples/Foundatio.RabbitMQ.Subscribe/Foundatio.RabbitMQ.Subscribe.csproj")
     .WaitFor(chaosNodes[0])
     .WaitFor(chaosNodes[1])
     .WaitFor(chaosNodes[2])
