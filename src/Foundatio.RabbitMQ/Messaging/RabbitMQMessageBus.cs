@@ -527,6 +527,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 _isPublisherBlocked = false;
                 _publisherBlockedReason = null;
 
+                // RabbitMQ 3.12 closed the previous connection, which made publishes wait for a recovery that never comes.
+                _publisherReady.Set();
+
                 _publisherChannel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
                 await CreateRegularExchangeAsync(_publisherChannel).AnyContext();
             }
