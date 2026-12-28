@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using RabbitMQ.Client.Exceptions;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -33,7 +34,8 @@ public class RabbitMqConnectionTests(ITestOutputHelper output) : TestWithLogging
 
             // Assert
             Assert.Same(publish, completed);
-            await Assert.ThrowsAnyAsync<Exception>(() => publish);
+            var exception = await Assert.ThrowsAsync<MessageBusException>(() => publish);
+            Assert.IsType<BrokerUnreachableException>(exception.InnerException);
         }
         finally
         {

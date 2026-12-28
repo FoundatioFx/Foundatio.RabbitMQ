@@ -75,10 +75,12 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     public bool GlobalQos { get; set; }
 
     /// <summary>
-    /// Sets the maximum number of times a message can be delivered (retried) before it is discarded. If using
-    /// classic queues, we will republish the message with an x-delivery-count header and acknowledge the previous message.
+    /// Sets the maximum number of times a message is retried after its first delivery fails. It is then dead-lettered,
+    /// or dropped when no dead-letter exchange is configured. On classic queues the message bus that received the message
+    /// passes it to its subscribers again, with the number of the retry in the x-delivery-count property. On quorum queues
+    /// the broker redelivers it.
     ///
-    /// Setting this to -1 means there is no limit on the number of deliveries.
+    /// Setting this to -1 means there is no limit on the number of retries.
     /// </summary>
     public long DeliveryLimit { get; set; } = 2;
 
@@ -337,8 +339,7 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
     /// <summary>
     /// Configures the message bus for RabbitMQ quorum queues using recommended settings.
     /// Disables auto-delete and exclusive mode for subscription queues,
-    /// and sets the quorum queue type. The broker's own delivery limit (20 on RabbitMQ 4.0+) stays in effect
-    /// as a safety net unless <see cref="DeliveryLimit(long)"/> is called, which also sets x-delivery-limit.
+    /// and sets quorum-specific arguments based on the current DeliveryLimit value.
     /// Preserves any existing arguments.
     /// </summary>
     /// <returns>The builder instance for method chaining.</returns>
@@ -351,6 +352,7 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
 
         // Add or update quorum-specific arguments
         Target.Arguments["x-queue-type"] = "quorum";
+        Target.Arguments["x-delivery-limit"] = Target.DeliveryLimit;
 
         return this;
     }

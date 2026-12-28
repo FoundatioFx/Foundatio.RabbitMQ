@@ -41,7 +41,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenConsumerTimeoutCancelsConsumerUnderRunningHandler_ResumesConsuming()
+    public async Task SubscribeAsync_WhenHandlerExceedsConsumerTimeout_ResumesConsuming()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
@@ -95,6 +95,41 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
+    public async Task DisposeAsync_WhenMessageArrivesBeforeSubscriptionCloses_LeavesUnhandledMessageInQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = $"recovery-shutdown-{Guid.NewGuid():N}";
+        int handled = 0;
+        var dispose = Task.CompletedTask;
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowClosing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = CreateInterceptedBus(queueName, AcknowledgementStrategy.Automatic);
+        messageBus.ClosingAllowed = allowClosing.Task;
+        messageBus.OnMessageArrived = () =>
+        {
+            dispose = messageBus.DisposeAsync().AsTask();
+            disposing.SetResult();
+        };
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => Interlocked.Increment(ref handled), TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "unhandled" }, cancellationToken: TestCancellationToken);
+        await disposing.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
+        allowClosing.SetResult();
+        await dispose;
+
+        // Assert
+        Assert.Equal(0, handled);
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        Assert.NotNull(await channel.BasicGetAsync(queueName, autoAck: true, TestCancellationToken));
+    }
+
+    [Fact]
     public async Task SubscribeAsync_WithDurableQueue_WhenQueueHomeNodeRestarts_ResumesConsuming()
     {
         // Arrange
@@ -118,6 +153,26 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
 
         // Assert
         await PublishUntilReceivedAsync(messageBus, received, "after-restart", TimeSpan.FromSeconds(90));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenBrokerClosesConnectionWithAccessRefused_ResumesConsuming()
+    {
+        // Arrange
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+        string queueName = $"recovery-refused-{Guid.NewGuid():N}";
+        var received = new ConcurrentBag<string>();
+
+        await using var messageBus = CreateDurableBus(Chaos.GetConnectionString("chaos-1"), queueName);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+        await PublishUntilReceivedAsync(messageBus, received, "before-refused", _resumeTimeout);
+
+        // Act
+        await Chaos.RefuseConsumerConnectionsAsync("chaos-1", TestCancellationToken);
+        await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
+
+        // Assert
+        await PublishUntilReceivedAsync(messageBus, received, "after-refused", _resumeTimeout);
     }
 
     [Fact]
@@ -181,7 +236,8 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
     }
 
-    private InterceptedMessageBus CreateInterceptedBus(string queueName)
+    private InterceptedMessageBus CreateInterceptedBus(string queueName,
+        AcknowledgementStrategy acknowledgementStrategy = AcknowledgementStrategy.FireAndForget)
     {
         return new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
             .ConnectionString(fixture.MessagingConnectionString!)
@@ -189,6 +245,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
             .SubscriptionQueueName(queueName)
             .IsSubscriptionQueueExclusive(false)
             .SubscriptionQueueAutoDelete(false)
+            .AcknowledgementStrategy(acknowledgementStrategy)
             .NetworkRecoveryInterval(TimeSpan.FromSeconds(1))
             .LoggerFactory(Log)
             .Build());

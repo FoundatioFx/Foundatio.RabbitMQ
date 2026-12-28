@@ -99,30 +99,29 @@ This library uses the `RabbitMQ.Client` package (AMQP 0.9.1). To use AMQP 1.0 fe
 
 The RabbitMQ client automatically reconnects after a dropped connection (network failure, broker restart, rolling upgrade) and restores exchanges, queues, bindings and consumers. `NetworkRecoveryInterval` controls the time between attempts.
 
-The broker can also end a subscription without dropping the connection: it cancels the consumer when the queue is deleted or its home node goes down, and it closes the channel, or cancels the consumer on RabbitMQ 4.3+, when a handler exceeds the delivery acknowledgement timeout (`consumer_timeout`, 30 minutes by default). The client does not recover from these, so the message bus rebuilds the subscription itself on a new connection. It retries until it succeeds, waiting `NetworkRecoveryInterval` (5 seconds by default) between attempts and backing off up to 30 seconds.
+The broker can also end a subscription without dropping the connection: it cancels the consumer when the queue is deleted or its home node goes down, and it closes the channel when a handler exceeds the delivery acknowledgement timeout (`consumer_timeout`, 30 minutes by default). The client does not recover from these, so the message bus rebuilds the subscription itself on a new connection. It retries until it succeeds, waiting `NetworkRecoveryInterval` (5 seconds by default) between attempts and backing off up to 30 seconds.
 
 What to expect:
 
 - Look for the warnings `Consumer was cancelled by the broker` or `Subscriber channel was closed by the broker`, followed by `Resubscribed after N attempt(s)`. Repeated `Unable to resubscribe` warnings, which become errors after one minute, mean the broker cannot be reached or the queue cannot be declared.
 - With `AcknowledgementStrategy.Automatic`, a message that was still being handled when the channel was lost is redelivered by the broker, so handlers should be idempotent. With the default `FireAndForget`, messages already delivered to the client are lost.
+- Messages published while the queue does not exist are lost. A `SubscribeAsync` call made during a rebuild returns before the subscription is back.
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
-- If the broker closes only the publisher channel (for example because a message exceeds the broker's `max_message_size` or the exchange was deleted), the next publish recreates the channel and redeclares the exchange. Deleting an exchange also deletes its queue bindings, and those only come back when each subscriber resubscribes or restarts.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
 ### Retries and Dead-Lettering
 
 With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retried up to `DeliveryLimit` times (default 2):
 
-- **Quorum queues:** the message is rejected back to the queue and the broker redelivers it.
-- **Classic queues:** the message is republished with an `x-delivery-count` header **directly to the failing subscriber's queue**, through the default exchange, so other subscribers of the same topic never see the retry. The original is acknowledged only after the broker confirms the retry; if that fails, it goes back to the queue and is delivered again. If the acknowledgement itself is lost, the broker can deliver the original again next to its retry; the retry's `x-original-message-id` header holds the original's message ID. This requires the connection's user to have write permission on `amq.default` in the virtual host; without it every retry fails with a 403.
+- **Quorum queues:** the broker redelivers the message, possibly to another instance that shares the queue.
+- **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other subscribers of the topic never see the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
 
-When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` (or a vhost policy) and drops it when none is configured. Configure a dead-letter exchange for every queue whose messages must not be lost. A classic retry is published with the queue name as its routing key, so if the dead-letter exchange routes by key, pass the key to use as the second argument of `DeadLetterExchange(...)`.
+Every handler on the message bus that matches the message runs again, including those that succeeded. The `x-delivery-count` property holds the number of the retry and is absent on the first attempt.
 
-This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues also have a limit in the broker (20 since RabbitMQ 4.0), which covers redeliveries that don't come from a failing handler, such as dropped connections. `UseQuorumQueues()` leaves the broker's limit alone; calling `DeliveryLimit(n)` also sets it to `n`.
+When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` or a policy, and drops it when there is none. Configure a dead-letter exchange for every queue whose messages must not be lost.
 
-- Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
-- Earlier versions always set the broker's limit, to 2 by default. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default. This includes queues that are quorum queues only because of the virtual host's default queue type.
-- Earlier versions can't subscribe to a queue that was created without that limit. Recreate queues only after every instance is upgraded, or call `DeliveryLimit(2)` to stay compatible while versions are mixed or if you may need to roll back.
+- Don't route the dead-letter exchange back to the same topic: every message that keeps failing then loops forever, because RabbitMQ doesn't break dead-letter cycles for rejected messages.
+- A message whose body can't be deserialized is logged and acknowledged without calling the handler, so it is neither retried nor dead-lettered.
 
 ### OpenTelemetry
 

@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using Xunit;
 
@@ -17,42 +18,44 @@ namespace Foundatio.RabbitMQ.Tests.Messaging;
 public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     : TestWithLoggingBase(output)
 {
+    private const string DeliveryCountHeader = "x-delivery-count";
     private static readonly TimeSpan _timeout = TimeSpan.FromSeconds(30);
 
+    private readonly string _topic = $"retry-topic-{Guid.NewGuid():N}";
+    private readonly string _queueName = $"retry-queue-{Guid.NewGuid():N}";
+
     [Fact]
-    public async Task SubscribeAsync_WhenOneClassicSubscriberFails_RetriesOnlyThatSubscribersQueue()
+    public async Task SubscribeAsync_WhenOneClassicSubscriberFails_DoesNotRetryOtherSubscribers()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        string topic = $"retry-topic-{Guid.NewGuid():N}";
-        int failingDeliveries = 0;
-        var retriesExhausted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
         var healthyDeliveries = new ConcurrentQueue<string>();
-        var sentinelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retried = NewSignal();
+        var sentinelReceived = NewSignal();
 
-        await using var failingSubscriber = CreateClassicBus(topic);
-        await using var healthySubscriber = CreateClassicBus(topic);
-
+        await using var failingSubscriber = CreateBus();
+        await using var healthySubscriber = CreateBus($"{_queueName}-healthy");
         await failingSubscriber.SubscribeAsync<SimpleMessageA>(m =>
         {
             if (m.Data == "sentinel")
                 return;
 
-            if (Interlocked.Increment(ref failingDeliveries) == 3)
-                retriesExhausted.SetResult();
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new InvalidOperationException("Simulated handler failure");
 
-            throw new InvalidOperationException("Simulated handler failure");
+            retried.TrySetResult();
         }, TestCancellationToken);
         await healthySubscriber.SubscribeAsync<SimpleMessageA>(m =>
         {
             healthyDeliveries.Enqueue(m.Data!);
             if (m.Data == "sentinel")
-                sentinelReceived.SetResult();
+                sentinelReceived.TrySetResult();
         }, TestCancellationToken);
 
         // Act
         await healthySubscriber.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
-        await retriesExhausted.Task.WaitAsync(_timeout, TestCancellationToken);
+        await retried.Task.WaitAsync(_timeout, TestCancellationToken);
         await healthySubscriber.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
         await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
 
@@ -61,23 +64,132 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenRetryCannotBeRepublished_ReturnsMessageToQueue()
+    public async Task SubscribeAsync_WhenClassicHandlerFailsOnce_RetriesTheSameMessage()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        int invocations = 0;
-        var succeeded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveries = new ConcurrentQueue<(string? MessageId, string? DeliveryCount)>();
+        var succeeded = NewSignal();
 
-        await using var messageBus = new RabbitMQMessageBus(o => o
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic($"retry-topic-{Guid.NewGuid():N}")
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .PublishRecoveryTimeout(TimeSpan.Zero)
-            .LoggerFactory(Log));
+        // The sentinel shows that the message before it was settled, but its own acknowledgement can be cut off by the disposal.
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
+        {
+            deliveries.Enqueue((m.UniqueId, m.Properties.TryGetValue(DeliveryCountHeader, out string? count) ? count : null));
+            if (deliveries.Count == 1)
+                throw new InvalidOperationException("Simulated handler failure");
 
+            succeeded.TrySetResult();
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "original" }, TestCancellationToken);
+        await succeeded.Task.WaitAsync(_timeout, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "sentinel" }, TestCancellationToken);
+        await WaitUntilAsync(() => deliveries.Any(d => d.MessageId == "sentinel"));
+
+        // Assert
+        Assert.Equal([("original", null), ("original", "1")], deliveries.Take(2));
+        Assert.Equal(3, deliveries.Count);
+        await messageBus.DisposeAsync();
+        Assert.NotEqual("original", (await TakeRemainingMessageAsync())?.BasicProperties.MessageId);
+    }
+
+    [Theory]
+    [InlineData(null, 3)]
+    [InlineData(1L, 2)]
+    public async Task SubscribeAsync_WhenClassicHandlerAlwaysFails_StopsAtTheDeliveryLimit(long? republishedDeliveryCount, int expectedAttempts)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int attempts = 0;
+        var sentinelReceived = NewSignal();
+
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (m.Data == "sentinel")
+            {
+                sentinelReceived.TrySetResult();
+                return;
+            }
+
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+        var properties = new BasicProperties { MessageId = "poisoned", Type = typeof(SimpleMessageA).AssemblyQualifiedName };
+        if (republishedDeliveryCount is not null)
+            properties.Headers = new Dictionary<string, object?> { [DeliveryCountHeader] = republishedDeliveryCount };
+
+        // Act
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.BasicPublishAsync(_topic, String.Empty, mandatory: false, properties, "{\"Data\":\"poisoned\"}"u8.ToArray(), TestCancellationToken);
+        await WaitUntilAsync(() => Log.LogEntries.Any(e => e.LogLevel == LogLevel.Warning && e.Message.Contains("poisoned") && e.Message.Contains("3 attempts")));
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
+        await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(expectedAttempts, Volatile.Read(ref attempts));
+        await messageBus.DisposeAsync();
+        Assert.NotEqual("poisoned", (await TakeRemainingMessageAsync())?.BasicProperties.MessageId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WhenRetriesAreExhausted_DeadLettersTheMessage(bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"{_topic}-dead";
+        string deadLetterQueue = $"{_queueName}-dead";
+        int attempts = 0;
+
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, autoDelete: true, cancellationToken: TestCancellationToken);
+        await channel.QueueDeclareAsync(deadLetterQueue, cancellationToken: TestCancellationToken);
+        await channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, String.Empty, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = CreateBus(configure: o =>
+        {
+            o.DeadLetterExchange(deadLetterExchange);
+            if (useQuorumQueue)
+                o.UseQuorumQueues();
+
+            // Set directly, so that the broker's own limit on the quorum queue stays higher and can't dead-letter the message first.
+            o.Target.DeliveryLimit = 1;
+        });
         await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
         {
-            if (Interlocked.Increment(ref invocations) == 1)
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "exhausted" }, TestCancellationToken);
+        BasicGetResult? deadLettered = null;
+        await WaitUntilAsync(async () => (deadLettered = await channel.BasicGetAsync(deadLetterQueue, autoAck: true, TestCancellationToken)) is not null);
+
+        // Assert
+        Assert.Equal("exhausted", deadLettered!.BasicProperties.MessageId);
+        Assert.Equal("rejected", Encoding.UTF8.GetString((byte[])deadLettered.BasicProperties.Headers!["x-first-death-reason"]!));
+        Assert.Equal(2, Volatile.Read(ref attempts));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenPublisherIsUnavailable_StillRetriesClassicMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int attempts = 0;
+        var succeeded = NewSignal();
+
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
             {
                 messageBus.SimulatePublisherConnectionLost();
                 throw new InvalidOperationException("Simulated handler failure");
@@ -87,169 +199,111 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         }, TestCancellationToken);
 
         // Act
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "do-not-lose-me" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
 
         // Assert
         await succeeded.Task.WaitAsync(_timeout, TestCancellationToken);
-        Assert.Equal(2, Volatile.Read(ref invocations));
     }
 
     [Fact]
-    public async Task SubscribeAsync_WhenQueueIsDeletedBeforeRetry_ReportsFailedRepublish()
+    public async Task SubscribeAsync_WhenLastSubscriberLeavesBeforeClassicRetry_KeepsTheMessage()
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        string queueName = $"retry-queue-{Guid.NewGuid():N}";
-        var handling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var queueDeleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Log.DefaultLogLevel = LogLevel.Trace;
+        var received = NewSignal();
+        using var leaving = new CancellationTokenSource();
 
-        await using var messageBus = new RabbitMQMessageBus(o => o
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic($"retry-topic-{Guid.NewGuid():N}")
-            .SubscriptionQueueName(queueName)
-            .IsSubscriptionQueueExclusive(false)
-            .SubscriptionQueueAutoDelete(false)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .LoggerFactory(Log));
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            leaving.Cancel();
+            throw new InvalidOperationException("Simulated handler failure");
+        }, leaving.Token);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+        await WaitUntilAsync(() => Log.LogEntries.Any(e => e.Message.StartsWith("No subscribers", StringComparison.Ordinal)));
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+
+        // Assert
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_DuringClassicRetry_LeavesTheMessageInTheQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int attempts = 0;
+        var retrying = NewSignal();
+        var disposing = NewSignal();
+
+        await using var messageBus = CreateBus();
         await messageBus.SubscribeAsync<SimpleMessageA>(async _ =>
         {
-            handling.TrySetResult();
-            await queueDeleted.Task.WaitAsync(_timeout, TestCancellationToken);
+            if (Interlocked.Increment(ref attempts) == 2)
+            {
+                retrying.TrySetResult();
+                await disposing.Task.WaitAsync(_timeout, CancellationToken.None);
+            }
+
             throw new InvalidOperationException("Simulated handler failure");
         }, TestCancellationToken);
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "unroutable" }, cancellationToken: TestCancellationToken);
-        await handling.Task.WaitAsync(_timeout, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "original" }, TestCancellationToken);
+        await retrying.Task.WaitAsync(_timeout, TestCancellationToken);
 
         // Act
-        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
-        await channel.QueueDeleteAsync(queueName, cancellationToken: TestCancellationToken);
-        queueDeleted.SetResult();
+        var dispose = messageBus.DisposeAsync().AsTask();
+        disposing.TrySetResult();
+        await dispose.WaitAsync(_timeout, TestCancellationToken);
 
         // Assert
+        var remaining = await TakeRemainingMessageAsync();
+        Assert.Equal("original", remaining?.BasicProperties.MessageId);
+        Assert.Equal(0u, remaining?.MessageCount);
+        Assert.Equal(2, Volatile.Read(ref attempts));
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private Task WaitUntilAsync(Func<bool> condition) => WaitUntilAsync(() => Task.FromResult(condition()));
+
+    private async Task WaitUntilAsync(Func<Task<bool>> condition)
+    {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         timeout.CancelAfter(_timeout);
-        while (!Log.LogEntries.Any(e => e.Message.StartsWith("Failed to republish message", StringComparison.Ordinal)))
-            await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+        while (!await condition())
+            await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
     }
 
-    [Fact]
-    public async Task SubscribeAsync_WhenAcknowledgeFailsAfterRetryIsConfirmed_DoesNotReturnOriginalToQueue()
+    private RabbitMQMessageBus CreateBus(string? queueName = null, Action<RabbitMQMessageBusOptionsBuilder>? configure = null)
     {
-        // Arrange
-        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        var settlements = new ConcurrentQueue<string>();
-        var retryAcknowledged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var messageIds = new ConcurrentQueue<string?>();
-
-        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic($"retry-topic-{Guid.NewGuid():N}")
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .LoggerFactory(Log)
-            .Build())
-        {
-            OnChannelCall = method =>
-            {
-                if (method is not (nameof(IChannel.BasicAckAsync) or nameof(IChannel.BasicNackAsync) or nameof(IChannel.BasicRejectAsync)))
-                    return;
-
-                settlements.Enqueue(method);
-                if (settlements.Count == 1)
-                    throw new InvalidOperationException("Simulated acknowledge failure");
-
-                retryAcknowledged.TrySetResult();
-            }
-        };
-        await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
-        {
-            if (m.Properties.TryGetValue("x-original-message-id", out string? originalMessageId))
-            {
-                messageIds.Enqueue(originalMessageId);
-                return;
-            }
-
-            messageIds.Enqueue(m.UniqueId);
-            throw new InvalidOperationException("Simulated handler failure");
-        }, TestCancellationToken);
-
-        // Act
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
-        await retryAcknowledged.Task.WaitAsync(_timeout, TestCancellationToken);
-
-        // Assert
-        Assert.Equal([nameof(IChannel.BasicAckAsync), nameof(IChannel.BasicAckAsync)], settlements);
-        Assert.Equal(2, messageIds.Count);
-        Assert.Single(messageIds.Distinct());
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SubscribeAsync_WhenRetriesAreExhausted_DeadLettersMessageToConfiguredExchange(bool useQuorumQueue)
-    {
-        // Arrange
-        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
-        string deadLetterExchange = $"retry-dlx-{Guid.NewGuid():N}";
-        string deadLetterQueue = $"retry-dlq-{Guid.NewGuid():N}";
-        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
-        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
-        await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, cancellationToken: TestCancellationToken);
-        await channel.QueueDeclareAsync(deadLetterQueue, durable: true, exclusive: false, autoDelete: false, cancellationToken: TestCancellationToken);
-        await channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, String.Empty, cancellationToken: TestCancellationToken);
-
-        await using var messageBus = new RabbitMQMessageBus(o =>
+        return new RabbitMQMessageBus(o =>
         {
             o.ConnectionString(fixture.MessagingConnectionString!)
-                .Topic($"retry-topic-{Guid.NewGuid():N}")
-                .SubscriptionQueueName($"retry-queue-{Guid.NewGuid():N}")
+                .Topic(_topic)
+                .SubscriptionQueueName(queueName ?? _queueName)
                 .IsSubscriptionQueueExclusive(false)
                 .SubscriptionQueueAutoDelete(false)
                 .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-                .DeliveryLimit(1)
-                .DeadLetterExchange(deadLetterExchange)
+                .PublishRecoveryTimeout(TimeSpan.Zero)
                 .LoggerFactory(Log);
-
-            if (useQuorumQueue)
-                o.UseQuorumQueues();
+            configure?.Invoke(o);
 
             return o;
         });
-        int invocations = 0;
-        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
-        {
-            Interlocked.Increment(ref invocations);
-            throw new InvalidOperationException("Simulated handler failure");
-        }, TestCancellationToken);
-
-        // Act
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "exhaust-me" }, cancellationToken: TestCancellationToken);
-
-        // Assert
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        BasicGetResult? deadLettered = null;
-        while (deadLettered is null)
-        {
-            deadLettered = await channel.BasicGetAsync(deadLetterQueue, autoAck: true, timeout.Token);
-            if (deadLettered is null)
-                await Task.Delay(TimeSpan.FromMilliseconds(200), timeout.Token);
-        }
-
-        Assert.Contains("exhaust-me", Encoding.UTF8.GetString(deadLettered.Body.Span));
-        Assert.Equal(2, Volatile.Read(ref invocations));
-        var deaths = Assert.IsType<List<object>>(deadLettered.BasicProperties.Headers!["x-death"]);
-        var death = Assert.IsType<Dictionary<string, object>>(Assert.Single(deaths));
-        Assert.Equal("rejected", Encoding.UTF8.GetString((byte[])death["reason"]));
     }
 
-    private RabbitMQMessageBus CreateClassicBus(string topic)
+    private Task<IConnection> ConnectAsync()
     {
-        return new RabbitMQMessageBus(o => o
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic(topic)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .LoggerFactory(Log));
+        return new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
+    }
+
+    private async Task<BasicGetResult?> TakeRemainingMessageAsync()
+    {
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        return await channel.BasicGetAsync(_queueName, autoAck: true, TestCancellationToken);
     }
 }

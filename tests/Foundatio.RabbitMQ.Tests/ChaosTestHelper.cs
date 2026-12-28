@@ -125,6 +125,15 @@ public class ChaosTestHelper
         return DockerExecAsync(resourceName, "rabbitmqctl close_all_connections chaos-test", cancellationToken);
     }
 
+    /// <summary>
+    /// Makes the broker close every connection that has a consumer with ACCESS_REFUSED (403).
+    /// </summary>
+    public Task RefuseConsumerConnectionsAsync(string resourceName, CancellationToken cancellationToken = default)
+    {
+        _logger.LogInformation("Closing consumer connections on {Resource} with ACCESS_REFUSED", resourceName);
+        return DockerExecAsync(resourceName, "rabbitmqctl eval \"[C ! {channel_exit, 0, {amqp_error, access_refused, [], none}} || [{connection, C}, {consumer_count, N}] <- rabbit_channel:info_all([connection, consumer_count]), N > 0].\"", cancellationToken);
+    }
+
     public string GetConnectionString(string resourceName)
     {
         var endpoint = _fixture.App.GetEndpoint(resourceName, "amqp");
@@ -140,14 +149,6 @@ public class ChaosTestHelper
 
     public Task SetBrokerRunningAsync(string resourceName, bool running, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, running ? "rabbitmqctl start_app" : "rabbitmqctl stop_app", cancellationToken);
-
-    public async Task<string> CreateQuorumVirtualHostAsync(string resourceName, CancellationToken cancellationToken)
-    {
-        string virtualHost = $"quorum-{Guid.NewGuid():N}";
-        await DockerExecAsync(resourceName, $"rabbitmqctl add_vhost {virtualHost} --default-queue-type quorum", cancellationToken);
-        await DockerExecAsync(resourceName, $"rabbitmqctl set_permissions -p {virtualHost} guest .* .* .*", cancellationToken);
-        return $"{GetConnectionString(resourceName)}/{virtualHost}";
-    }
 
     public Task<string> GetQuorumStatusAsync(string resourceName, string queue, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, $"rabbitmq-queues quorum_status {queue}", cancellationToken);
