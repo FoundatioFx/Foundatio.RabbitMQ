@@ -343,7 +343,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         var subscriberChannel = subscription.Channel;
 
-        using var _ = _logger.BeginScope(s => s
+        using var scope = _logger.BeginScope(s => s
             .Property("MessageId", envelope.BasicProperties.MessageId)
             .Property("DeliveryTag", envelope.DeliveryTag));
 
@@ -352,8 +352,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_subscribers.IsEmpty)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
+
+            // Closing the subscription returns the message to the queue. It runs in the background because the client
+            // waits for this handler to finish first.
             if (CanSettle(subscriberChannel, envelope))
-                await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+                _ = Task.Run(() => StopConsumingAsync(subscription));
 
             return;
         }
@@ -1007,6 +1010,26 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             if (DetachSubscription() is { } subscription)
                 await subscription.Connection.DisposeAsync().AnyContext();
         }
+    }
+
+    /// <summary>
+    /// Closes a subscription that has no subscribers left, because the broker would keep redelivering its messages.
+    /// The next <see cref="EnsureTopicSubscriptionAsync"/> call creates a new one.
+    /// </summary>
+    private async Task StopConsumingAsync(Subscription idle)
+    {
+        using (await _subscriberLock.LockAsync().AnyContext())
+        {
+            if (!ReferenceEquals(_subscription, idle))
+                return;
+
+            _logger.LogInformation("Stopped consuming because there are no subscribers left");
+            DetachSubscription();
+            await DisposeStaleConnectionAsync(idle.Connection).AnyContext();
+        }
+
+        // A subscriber added just before the subscription was detached still found it healthy.
+        ScheduleResubscribe();
     }
 
     private Subscription? DetachSubscription()

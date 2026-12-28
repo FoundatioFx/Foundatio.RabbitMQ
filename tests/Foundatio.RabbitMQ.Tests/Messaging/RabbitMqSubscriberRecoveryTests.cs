@@ -129,6 +129,73 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         Assert.NotNull(await channel.BasicGetAsync(queueName, autoAck: true, TestCancellationToken));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_AfterLastSubscriberLeft_ReceivesMessageKeptInQueue(bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = $"recovery-idle-{Guid.NewGuid():N}";
+        var received = new ConcurrentQueue<string>();
+        var sentinelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var leaving = new CancellationTokenSource();
+
+        await using var messageBus = new RabbitMQMessageBus(o =>
+        {
+            o.ConnectionString(fixture.MessagingConnectionString!)
+                .Topic($"recovery-topic-{Guid.NewGuid():N}")
+                .SubscriptionQueueName(queueName)
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .LoggerFactory(Log);
+            return useQuorumQueue ? o.UseQuorumQueues() : o;
+        });
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, leaving.Token);
+
+        // Act
+        await leaving.CancelAsync();
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "kept" }, cancellationToken: TestCancellationToken);
+        await WaitForIdleQueueAsync(queueName, expectedMessages: 1);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            received.Enqueue(m.Data!);
+            if (m.Data == "sentinel")
+                sentinelReceived.TrySetResult();
+        }, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
+        await sentinelReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(["kept", "sentinel"], received);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenLastSubscriberLeftExclusiveQueue_ResumesConsuming()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var received = new ConcurrentBag<string>();
+        using var leaving = new CancellationTokenSource();
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"recovery-topic-{Guid.NewGuid():N}")
+            .SubscriptionQueueName($"recovery-exclusive-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .LoggerFactory(Log));
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, leaving.Token);
+
+        // Act
+        await leaving.CancelAsync();
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "unhandled" }, cancellationToken: TestCancellationToken);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+
+        // Assert
+        await PublishUntilReceivedAsync(messageBus, received, "after-return", _resumeTimeout);
+    }
+
     [Fact]
     public async Task SubscribeAsync_WithDurableQueue_WhenQueueHomeNodeRestarts_ResumesConsuming()
     {
@@ -282,6 +349,18 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
                 await Task.Delay(TimeSpan.FromSeconds(1), timeoutSource.Token);
             }
         }
+    }
+
+    private async Task WaitForIdleQueueAsync(string queueName, uint expectedMessages)
+    {
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        timeoutSource.CancelAfter(_resumeTimeout);
+
+        while (await channel.QueueDeclarePassiveAsync(queueName, timeoutSource.Token) is not { ConsumerCount: 0 } queue || queue.MessageCount != expectedMessages)
+            await Task.Delay(TimeSpan.FromMilliseconds(100), timeoutSource.Token);
     }
 
     private static async Task DeleteQueueAsync(string connectionString, string queueName)

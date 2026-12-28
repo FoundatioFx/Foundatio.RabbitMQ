@@ -107,6 +107,7 @@ What to expect:
 - With `AcknowledgementStrategy.Automatic`, a message that was still being handled when the channel was lost is redelivered by the broker, so handlers should be idempotent. With the default `FireAndForget`, messages already delivered to the client are lost.
 - Messages published while the queue does not exist are lost. A `SubscribeAsync` call made during a rebuild returns before the subscription is back.
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
+- With `AcknowledgementStrategy.Automatic`, the message bus closes its subscription when a message arrives and no subscriber is left, and the next `SubscribeAsync` opens it again. A durable, non-exclusive queue keeps its messages meanwhile. The default exclusive queue is deleted with its connection, so messages published until then are lost.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
 ### OpenTelemetry
