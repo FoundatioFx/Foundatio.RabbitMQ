@@ -9,6 +9,7 @@ using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -138,6 +139,28 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         }
 
         Assert.Equal(deadLetterUnreadableMessages ? "unreadable" : null, deadLettered?.BasicProperties.MessageId);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithDeadLetterUnreadableMessagesWhenConversionThrows_RetriesMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var received = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var messageBus = new FailingConversionMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"unreadable-topic-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .DeadLetterUnreadableMessages()
+            .LoggerFactory(Log)
+            .Build());
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => { received.TrySetResult(m.Data); }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "retried" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal("retried", await received.Task.WaitAsync(_resumeTimeout, TestCancellationToken));
     }
 
     [Fact]
@@ -356,5 +379,18 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await using var connection = await factory.CreateConnectionAsync();
         await using var channel = await connection.CreateChannelAsync();
         await channel.QueueDeleteAsync(queueName);
+    }
+
+    private sealed class FailingConversionMessageBus(RabbitMQMessageBusOptions options) : RabbitMQMessageBus(options)
+    {
+        private int _conversions;
+
+        protected override IMessage ConvertToMessage(BasicDeliverEventArgs envelope)
+        {
+            if (Interlocked.Increment(ref _conversions) == 1)
+                throw new InvalidOperationException("Fail the first conversion");
+
+            return base.ConvertToMessage(envelope);
+        }
     }
 }
