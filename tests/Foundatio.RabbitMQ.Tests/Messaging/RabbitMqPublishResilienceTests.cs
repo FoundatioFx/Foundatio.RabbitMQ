@@ -292,6 +292,31 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
         int CountErrors() => Log.LogEntries.ToArray().Count(e => e.LogLevel is LogLevel.Error && e.Message.Contains("PRECONDITION_FAILED"));
     }
 
+    [Fact]
+    public async Task PublishAsync_WhenBlockedAfterBrokerClosesPublisherChannel_FailsFast()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic($"resilience-topic-{Guid.NewGuid():N}")
+            .PublisherConfirmsEnabled()
+            .LoggerFactory(Log));
+        await Assert.ThrowsAnyAsync<Exception>(() => messageBus.PublishAsync(
+            new SimpleMessageA { Data = new string('x', 17 * 1024 * 1024) }, cancellationToken: TestCancellationToken));
+        await messageBus.SimulatePublisherConnectionBlockedAsync();
+        int entriesBeforePublish = Log.LogEntries.Count();
+
+        // Act
+        var exception = await Assert.ThrowsAsync<MessageBusException>(() => messageBus.PublishAsync(
+            new SimpleMessageA { Data = "blocked" }, cancellationToken: TestCancellationToken));
+
+        // Assert
+        Assert.Contains("blocked by broker", exception.Message);
+        Assert.DoesNotContain(Log.LogEntries.ToArray().Skip(entriesBeforePublish), e => e.Message.Contains("Recreating the publisher channel"));
+    }
+
     private Task<string> ReadAsync(Channel<string> received)
     {
         return received.Reader.ReadAsync(TestCancellationToken).AsTask().WaitAsync(TimeSpan.FromSeconds(30), TestCancellationToken);

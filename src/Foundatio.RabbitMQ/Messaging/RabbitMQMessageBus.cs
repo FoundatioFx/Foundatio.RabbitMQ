@@ -536,6 +536,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Consider channel pooling or batch publishing for high-throughput scenarios.
             using (await LockPublisherAsync(cancellationToken).AnyContext())
             {
+                // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
+                // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
+                // Checked before recreating the channel, because the broker does not answer that request while it blocks the connection.
+                if (_isPublisherBlocked)
+                    throw new MessageBusException(
+                        $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
+
                 var channel = _publisherChannel;
                 if (channel is not { IsOpen: true })
                 {
@@ -544,12 +551,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
                     channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
                 }
-
-                // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
-                // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
-                if (_isPublisherBlocked)
-                    throw new MessageBusException(
-                        $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
 
                 await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
@@ -1214,6 +1215,15 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         return OnPublisherConnectionOnConnectionRecoveryErrorAsync(this,
             new ConnectionRecoveryErrorEventArgs(new Exception("Simulated recovery failure")));
+    }
+
+    /// <summary>
+    /// Simulates a broker resource alarm blocking the publisher connection for testing.
+    /// Subsequent publishes fail fast until the connection is unblocked.
+    /// </summary>
+    internal Task SimulatePublisherConnectionBlockedAsync()
+    {
+        return OnPublisherConnectionOnConnectionBlockedAsync(this, new ConnectionBlockedEventArgs("Simulated resource alarm"));
     }
 
     private sealed class Subscription(IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
