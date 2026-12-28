@@ -654,14 +654,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 await CreateRegularExchangeAsync(_publisherChannel).AnyContext();
             }
 
+            _publisherChannel.ChannelShutdownAsync += OnPublisherChannelShutdownAsync;
             _logger.LogTrace("The unique channel number for the publisher is : {ChannelNumber}", _publisherChannel.ChannelNumber);
         }
     }
 
     private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
     {
-        var closeReason = _publisherChannel?.CloseReason;
-        _logger.LogWarning("Publisher channel is closed while the connection is open ({ReplyCode} {ReplyText}); recreating it", closeReason?.ReplyCode, closeReason?.ReplyText);
+        _logger.LogInformation("Recreating the publisher channel");
 
         var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
         try
@@ -674,6 +674,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             throw;
         }
 
+        channel.ChannelShutdownAsync += OnPublisherChannelShutdownAsync;
         var closedChannel = _publisherChannel;
         _publisherChannel = channel;
 
@@ -681,6 +682,16 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             await closedChannel.DisposeAsync().AnyContext();
 
         return channel;
+    }
+
+    private Task OnPublisherChannelShutdownAsync(object sender, ShutdownEventArgs e)
+    {
+        // A lost connection also closes the channel, which the connection's shutdown handler reports.
+        if (e.Initiator == ShutdownInitiator.Application || _publisherConnection is not { IsOpen: true })
+            return Task.CompletedTask;
+
+        _logger.LogError("Publisher channel was closed by the broker ({ReplyCode} {ReplyText}). The message that caused this was not delivered; PublishAsync only throws for it with PublisherConfirmsEnabled()", e.ReplyCode, e.ReplyText);
+        return Task.CompletedTask;
     }
 
     private Task OnPublisherConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)
