@@ -136,22 +136,29 @@ public class RabbitMqDeliveryLimitTests(AspireFixture fixture, ITestOutputHelper
         Assert.Single(Log.LogEntries, e => IsExistingLimitWarning(e.Message));
     }
 
-    [Fact]
-    public async Task SubscribeAsync_WithExistingLimitAndDifferentDeadLetterExchange_Throws()
+    /// <summary>
+    /// The broker compares the dead-letter exchange before x-delivery-limit and the message TTL after it, so only the TTL
+    /// difference is found by the second declaration.
+    /// </summary>
+    [Theory]
+    [InlineData("x-dead-letter-exchange", "new-dead-letters")]
+    [InlineData("x-message-ttl", 60000L)]
+    public async Task SubscribeAsync_WithExistingLimitOnQuorumQueueAndOtherChangedArgument_Throws(string argument, object value)
     {
         // Arrange
         Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
         string queueName = await DeclareQueueAsync(fixture.MessagingConnectionString!,
             new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = 2L, ["x-dead-letter-exchange"] = "old-dead-letters" });
+        var arguments = new Dictionary<string, object?> { ["x-dead-letter-exchange"] = "old-dead-letters", [argument] = value };
         await using var messageBus = new RabbitMQMessageBus(o =>
-            Configure(o, fixture.MessagingConnectionString!, queueName).UseQuorumQueues().DeadLetterExchange("new-dead-letters"));
+            Configure(o, fixture.MessagingConnectionString!, queueName).Arguments(arguments).UseQuorumQueues());
 
         // Act
         var exception = await Assert.ThrowsAsync<OperationInterruptedException>(() =>
             messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken));
 
         // Assert
-        Assert.Contains("x-dead-letter-exchange", exception.Message);
+        Assert.Contains(argument, exception.Message);
         Assert.DoesNotContain(Log.LogEntries, e => IsExistingLimitWarning(e.Message));
     }
 
