@@ -136,6 +136,25 @@ public class RabbitMqDeliveryLimitTests(AspireFixture fixture, ITestOutputHelper
         Assert.Single(Log.LogEntries, e => IsExistingLimitWarning(e.Message));
     }
 
+    [Fact]
+    public async Task SubscribeAsync_WithExistingLimitAndDifferentDeadLetterExchange_Throws()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string queueName = await DeclareQueueAsync(fixture.MessagingConnectionString!,
+            new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-delivery-limit"] = 2L, ["x-dead-letter-exchange"] = "old-dead-letters" });
+        await using var messageBus = new RabbitMQMessageBus(o =>
+            Configure(o, fixture.MessagingConnectionString!, queueName).UseQuorumQueues().DeadLetterExchange("new-dead-letters"));
+
+        // Act
+        var exception = await Assert.ThrowsAsync<OperationInterruptedException>(() =>
+            messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken));
+
+        // Assert
+        Assert.Contains("x-dead-letter-exchange", exception.Message);
+        Assert.DoesNotContain(Log.LogEntries, e => IsExistingLimitWarning(e.Message));
+    }
+
     /// <summary>
     /// The message bus recognizes the refusal by this text. The chaos cluster runs RabbitMQ 4.2, the other broker 4.3.
     /// </summary>
