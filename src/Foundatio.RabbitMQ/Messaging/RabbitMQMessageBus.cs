@@ -438,7 +438,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
     {
         // Rule 1: If the limit is negative, retry without end regardless of queue type. The pause runs in the background
-        // so that other messages are still handled meanwhile.
+        // so that other messages are still handled, as long as fewer than PrefetchCount messages are waiting.
         if (_options.DeliveryLimit < 0)
         {
             _ = ReturnToQueueAfterDelayAsync(envelope, subscriberChannel);
