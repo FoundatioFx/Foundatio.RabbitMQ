@@ -20,6 +20,7 @@ public class AspireFixture : IAsyncLifetime
     public DistributedApplication App => _app ?? throw new InvalidOperationException("RabbitMQ test infrastructure is not initialized.");
     public string? MessagingConnectionString { get; private set; }
     public string? MessagingDelayedConnectionString { get; private set; }
+    public string? Messaging312ConnectionString { get; private set; }
     public bool ChaosClusterAvailable { get; private set; }
     public bool IsAvailable => MessagingConnectionString is not null;
 
@@ -36,7 +37,8 @@ public class AspireFixture : IAsyncLifetime
             bool[] isHealthy = await Task.WhenAll(
                 WaitUntilHealthyAsync(["messaging"], startup.Token),
                 WaitUntilHealthyAsync(["messaging-delayed"], startup.Token),
-                WaitUntilHealthyAsync(["chaos-1", "chaos-2", "chaos-3"], startup.Token));
+                WaitUntilHealthyAsync(["chaos-1", "chaos-2", "chaos-3"], startup.Token),
+                WaitUntilHealthyAsync(["messaging-3-12"], startup.Token));
 
             if (isHealthy[0])
                 MessagingConnectionString = await _app.GetConnectionStringAsync("messaging");
@@ -48,6 +50,12 @@ public class AspireFixture : IAsyncLifetime
             }
 
             ChaosClusterAvailable = isHealthy[2];
+
+            if (isHealthy[3])
+            {
+                var endpoint = _app.GetEndpoint("messaging-3-12", "amqp");
+                Messaging312ConnectionString = $"amqp://guest:guest@{endpoint.Host}:{endpoint.Port}";
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
         {
@@ -84,6 +92,7 @@ public class AspireFixture : IAsyncLifetime
         _builder = null;
         MessagingConnectionString = null;
         MessagingDelayedConnectionString = null;
+        Messaging312ConnectionString = null;
         ChaosClusterAvailable = false;
 
         try

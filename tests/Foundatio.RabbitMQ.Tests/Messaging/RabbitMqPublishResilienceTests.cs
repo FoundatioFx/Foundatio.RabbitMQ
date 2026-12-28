@@ -101,6 +101,27 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
     }
 
     [Fact]
+    public async Task PublishAsync_WhenBrokerClosesConnectionOverDelayedExchangeType_Delivers()
+    {
+        string? connectionString = fixture.Messaging312ConnectionString;
+        Assert.SkipWhen(String.IsNullOrEmpty(connectionString), "RabbitMQ 3.12 not available");
+
+        // Arrange
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(connectionString)
+            .Topic($"resilience-topic-{Guid.NewGuid():N}")
+            .LoggerFactory(Log));
+        var received = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => { received.TrySetResult(m.Data); }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "hello" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal("hello", await received.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken));
+    }
+
+    [Fact]
     public async Task PublishAsync_WhenConnectionHealthy_SucceedsImmediately()
     {
         Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");

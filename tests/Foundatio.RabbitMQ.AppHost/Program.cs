@@ -11,6 +11,12 @@ builder.AddContainer("messaging-delayed", "foundatiorabbitmq-rabbitmq-delayed", 
     .WithEndpoint(targetPort: 15672, name: "management", scheme: "http")
     .WithHttpHealthCheck("/", endpointName: "management");
 
+// RabbitMQ 3.12 closes the connection, and not only the channel, when it rejects an exchange type.
+builder.AddContainer("messaging-3-12", "rabbitmq", "3.12-management")
+    .WithEndpoint(targetPort: 5672, name: "amqp", scheme: "tcp")
+    .WithEndpoint(targetPort: 15672, name: "management", scheme: "http")
+    .WithHttpHealthCheck("/", endpointName: "management");
+
 var containerMemoryLimits = new[] { "384m", "448m", "512m" };
 var chaosHostnames = new[] { "chaos1", "chaos2", "chaos3" };
 var chaosNodes = new List<IResourceBuilder<ContainerResource>>(3);
