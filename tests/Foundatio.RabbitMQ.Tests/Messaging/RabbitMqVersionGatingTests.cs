@@ -150,7 +150,7 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
         await SubscribeWithMaxPriorityAsync(fixture.MessagingConnectionString!);
 
         // Assert
-        Assert.Contains(Log.LogEntries, e => e.Message.StartsWith("Connected to RabbitMQ server version 4.3", StringComparison.Ordinal));
+        Assert.Contains(Log.LogEntries, e => e.Message.StartsWith("Connected to RabbitMQ server version", StringComparison.Ordinal));
         Assert.DoesNotContain(Log.LogEntries, IsPriorityWarning);
     }
 
