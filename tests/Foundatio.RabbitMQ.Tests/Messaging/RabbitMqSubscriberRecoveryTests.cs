@@ -60,18 +60,24 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
 
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "slow" && Interlocked.Increment(ref slowInvocations) == 1)
-                releaseSlowHandler.Wait(TimeSpan.FromSeconds(100));
+            if (String.Equals(m.Data, "slow") && Interlocked.Increment(ref slowInvocations) is 1)
+                releaseSlowHandler.Wait(TestCancellationToken);
             else
                 received.Add(m.Data!);
         }, TestCancellationToken);
 
-        // Act
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "slow" }, cancellationToken: TestCancellationToken);
+        try
+        {
+            // Act
+            await messageBus.PublishAsync(new SimpleMessageA { Data = "slow" }, cancellationToken: TestCancellationToken);
 
-        // Assert
-        await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(240));
-        releaseSlowHandler.Set();
+            // Assert: the slow handler still blocks the original consumer, so only a new subscription can receive this.
+            await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(240));
+        }
+        finally
+        {
+            releaseSlowHandler.Set();
+        }
     }
 
     [Fact]
@@ -130,7 +136,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
-    public async Task SubscribeAsync_WithDurableQueue_WhenQueueHomeNodeRestarts_ResumesConsuming()
+    public async Task SubscribeAsync_WhenDurableQueueHomeNodeRestarts_ResumesConsuming()
     {
         // Arrange
         Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
@@ -188,7 +194,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await PublishUntilReceivedAsync(messageBus, received, "before-cancel", _resumeTimeout);
 
         // The client reports a connection attempt that timed out as canceled.
-        messageBus.OnConnecting = attempt => attempt == 1
+        messageBus.OnConnecting = attempt => attempt is 1
             ? Task.FromException(new OperationCanceledException("Simulated connection timeout"))
             : Task.CompletedTask;
 
@@ -215,7 +221,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
 
         messageBus.OnConnecting = async attempt =>
         {
-            if (attempt == 1)
+            if (attempt is 1)
             {
                 firstAttemptFailed.SetResult();
                 throw new InvalidOperationException("Simulated connection failure");
@@ -278,7 +284,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogDebug(ex, "Publish failed while the broker is recovering");
+                _logger.LogDebug(ex, "Publish failed while the broker is recovering: {Message}", ex.Message);
                 await Task.Delay(TimeSpan.FromSeconds(1), timeoutSource.Token);
             }
         }
