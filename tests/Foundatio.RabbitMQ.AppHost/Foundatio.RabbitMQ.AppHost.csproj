@@ -7,11 +7,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <NoWarn>$(NoWarn);CS1591;NU1903</NoWarn>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="Aspire.Hosting.RabbitMQ" Version="13.6.5" />
+    <!-- Aspire.Hosting pins a version with a known vulnerability (GHSA-r5w3-c3gf-w53h). Remove once Aspire updates it. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
   <ItemGroup>

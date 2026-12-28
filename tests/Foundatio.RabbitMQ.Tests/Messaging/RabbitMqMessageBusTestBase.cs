@@ -14,17 +14,17 @@ namespace Foundatio.RabbitMQ.Tests.Messaging;
 
 public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestOutputHelper output) : MessageBusTestBase(output)
 {
-    private readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
+    protected readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
     protected readonly string ConnectionString = connectionString;
     protected virtual bool UsesQuorumQueues => true;
 
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
-        if (string.IsNullOrEmpty(ConnectionString))
-            return null;
+        Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
 
         return new RabbitMQMessageBus(o =>
         {
+            o.Topic(_topic);
             o.SubscriptionQueueName($"{_topic}_{Guid.NewGuid():N}");
             o.ConnectionString(ConnectionString);
             o.UseQuorumQueues();
