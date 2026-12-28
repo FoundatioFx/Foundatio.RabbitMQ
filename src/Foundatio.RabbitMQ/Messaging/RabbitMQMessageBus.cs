@@ -28,7 +28,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncLock _subscriberLock = new();
-    private readonly Lock _registrationLock = new();
+    private readonly System.Threading.Lock _registrationLock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
     private readonly ConnectionFactory _factory;
     private readonly List<AmqpTcpEndpoint> _endpoints;
