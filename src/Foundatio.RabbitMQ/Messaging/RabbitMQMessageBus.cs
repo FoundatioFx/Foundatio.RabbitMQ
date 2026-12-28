@@ -602,7 +602,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         byte[] data = SerializeMessageBody(messageType, message);
 
         if (_options.RequireDurableDelayedDelivery && options.DeliveryDelay.HasValue && options.DeliveryDelay.Value > TimeSpan.Zero)
-            await ThrowIfBrokerCannotHoldDelayAsync(messageType, cancellationToken).AnyContext();
+            ThrowIfBrokerCannotHoldDelay(messageType);
 
         // if the RabbitMQ plugin is not available, then use the base class delay mechanism
         if (_delayedExchangePluginEnabled is false && options.DeliveryDelay.HasValue && options.DeliveryDelay.Value > TimeSpan.Zero)
@@ -707,13 +707,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Version.TryParse(Encoding.UTF8.GetString(bytes), out var version) ? version : null;
     }
 
-    private async ValueTask ThrowIfBrokerCannotHoldDelayAsync(string messageType, CancellationToken cancellationToken)
+    private void ThrowIfBrokerCannotHoldDelay(string messageType)
     {
-        // The first publish exposes the publisher channel before it has detected the delayed exchange.
-        // It holds the lock until it has, so taking the lock once waits for the detection to finish.
-        if (_delayedExchangePluginEnabled is null)
-            (await _lock.LockAsync(cancellationToken).AnyContext()).Dispose();
-
         if (_delayedExchangePluginEnabled is true)
             return;
 
