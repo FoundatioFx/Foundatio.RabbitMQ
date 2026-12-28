@@ -27,7 +27,8 @@ public class AspireFixture : IAsyncLifetime
     {
         try
         {
-            using var startup = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+            using var startup = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            startup.CancelAfter(TimeSpan.FromMinutes(3));
             _builder = await DistributedApplicationTestingBuilder.CreateAsync<Projects.Foundatio_RabbitMQ_AppHost>(
                 [$"--RabbitMQ:TestContainerPrefix={ContainerPrefix}"], startup.Token);
             _app = await _builder.BuildAsync(startup.Token);
