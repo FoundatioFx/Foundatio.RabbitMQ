@@ -142,7 +142,7 @@ public class RabbitMqVersionGatingTests(AspireFixture fixture, ITestOutputHelper
         await messageBus.PublishAsync(new SimpleMessageA { Data = "second" }, cancellationToken: TestCancellationToken);
 
         // Assert
-        Assert.Single(Log.LogEntries, e => e.LogLevel == LogLevel.Warning
+        Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning
             && e.Message.Contains("rabbitmq_delayed_message_exchange plugin is deprecated", StringComparison.Ordinal));
     }
 }
