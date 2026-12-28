@@ -236,6 +236,39 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
     }
 
+    [Theory]
+    [InlineData(1)] // The publisher connection, which declares the topic
+    [InlineData(2)] // The subscriber connection
+    public async Task SubscribeAsync_AfterFailedAttempt_CallsOnlyTheNewHandler(int failingConnection)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int failedHandlerCalls = 0;
+        var lastReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = CreateInterceptedBus($"recovery-failed-{Guid.NewGuid():N}");
+        messageBus.OnConnecting = attempt => attempt == failingConnection
+            ? Task.FromException(new InvalidOperationException("Simulated connection failure"))
+            : Task.CompletedTask;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            messageBus.SubscribeAsync<SimpleMessageA>(_ => Interlocked.Increment(ref failedHandlerCalls), TestCancellationToken));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (m.Data == "last")
+                lastReceived.TrySetResult();
+        }, TestCancellationToken);
+
+        // Messages are handled one at a time, so every handler is done with the first one when the last one arrives.
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "first" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "last" }, cancellationToken: TestCancellationToken);
+        await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(0, Volatile.Read(ref failedHandlerCalls));
+    }
+
     private InterceptedMessageBus CreateInterceptedBus(string queueName,
         AcknowledgementStrategy acknowledgementStrategy = AcknowledgementStrategy.FireAndForget)
     {
