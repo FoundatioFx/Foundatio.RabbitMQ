@@ -393,16 +393,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
     }
 
-    /// <summary>
-    /// The base class skips subscribers whose message body can't be deserialized and reports the message as handled.
-    /// Subscribers to <see cref="IMessage"/> and <see cref="IMessage{T}"/> are called anyway and can read the raw data.
-    /// </summary>
-    private bool IsUnreadable(IMessage message)
-    {
-        return GetMessageSubscribers(message).Any(s => s.Type != typeof(IMessage) && s.GenericType is null)
-            && message.GetBody() is null;
-    }
-
     private bool CanSettle(IChannel channel, BasicDeliverEventArgs envelope)
     {
         if (_options.AcknowledgementStrategy != AcknowledgementStrategy.Automatic)
@@ -414,6 +404,16 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _logger.LogDebug("Subscription closed before message ({MessageId}) could be settled; the broker will redeliver it", envelope.BasicProperties.MessageId);
         return false;
+    }
+
+    /// <summary>
+    /// The base class skips subscribers whose message body can't be deserialized and reports the message as handled.
+    /// Subscribers to <see cref="IMessage"/> and <see cref="IMessage{T}"/> are called anyway and can read the raw data.
+    /// </summary>
+    private bool IsUnreadable(IMessage message)
+    {
+        return GetMessageSubscribers(message).Any(s => s.Type != typeof(IMessage) && s.GenericType is null)
+            && message.GetBody() is null;
     }
 
     private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
