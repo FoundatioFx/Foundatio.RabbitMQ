@@ -205,6 +205,38 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task SubscribeAsync_WhenClassicMessageConversionFails_RetriesTheMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int conversions = 0;
+        var received = NewSignal();
+
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic(_topic)
+            .SubscriptionQueueName(_queueName)
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .LoggerFactory(Log)
+            .Build())
+        {
+            OnMessageArrived = () =>
+            {
+                if (Interlocked.Increment(ref conversions) <= 2)
+                    throw new InvalidOperationException("Simulated conversion failure");
+            }
+        };
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+
+        // Assert
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+        Assert.Equal(3, Volatile.Read(ref conversions));
+    }
+
+    [Fact]
     public async Task SubscribeAsync_WhenPublisherIsUnavailable_StillRetriesClassicMessage()
     {
         // Arrange
