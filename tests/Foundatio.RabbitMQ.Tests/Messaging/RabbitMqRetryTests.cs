@@ -150,13 +150,13 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var messageBus = CreateUnlimitedBus(timeProvider, useQuorumQueue);
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "healthy")
+            if (String.Equals(m.Data, "healthy"))
             {
                 healthyMessageHandled.Release();
                 return;
             }
 
-            if (Interlocked.Increment(ref attempts) == 2)
+            if (Interlocked.Increment(ref attempts) is 2)
                 retried.TrySetResult();
 
             throw new InvalidOperationException("Simulated handler failure");
@@ -188,7 +188,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var messageBus = CreateUnlimitedBus(new FakeTimeProvider());
         await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
         {
-            if (m.UniqueId != "sentinel")
+            if (!String.Equals(m.UniqueId, "sentinel"))
                 throw new InvalidOperationException("Simulated handler failure");
 
             sentinelReceived.TrySetResult();

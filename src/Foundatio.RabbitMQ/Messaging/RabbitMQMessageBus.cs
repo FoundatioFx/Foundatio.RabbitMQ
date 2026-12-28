@@ -505,8 +505,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Subscription closed before message ({MessageId}) was returned to the queue; the broker will redeliver it",
-                envelope.BasicProperties.MessageId);
+            _logger.LogDebug(ex, "Subscription closed before message ({MessageId}) was returned to the queue; the broker will redeliver it: {Message}",
+                envelope.BasicProperties.MessageId, ex.Message);
         }
     }
 
