@@ -480,7 +480,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     protected override async Task EnsureTopicCreatedAsync(CancellationToken cancellationToken)
     {
-        if (_publisherChannel is not null)
+        // The channel is set before the delayed exchange is detected, and a publish that went ahead then would ignore its delay.
+        if (_publisherChannel is not null && _delayedExchangePluginEnabled.HasValue)
             return;
 
         using (await _lock.LockAsync(cancellationToken).AnyContext())
