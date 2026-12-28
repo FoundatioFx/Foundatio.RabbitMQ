@@ -123,6 +123,13 @@ When the retries are exhausted, the message is rejected **without requeueing**. 
 - Don't route the dead-letter exchange back to the same topic: every message that keeps failing then loops forever, because RabbitMQ doesn't break dead-letter cycles for rejected messages.
 - A message whose body can't be deserialized is logged and acknowledged without calling the handler, so it is neither retried nor dead-lettered.
 
+This library enforces `DeliveryLimit` whenever a handler fails. Quorum queues also have a limit in the broker (20 since RabbitMQ 4.0), which covers redeliveries that don't come from a failing handler, such as dropped connections. `UseQuorumQueues()` leaves the broker's limit alone; calling `DeliveryLimit(n)` also sets it to `n`.
+
+- Redeliveries after a dropped connection also raise the count that `DeliveryLimit` is compared with, so a message can have fewer retries left when its handler first fails.
+- Earlier versions always set the broker's limit, to 2 by default. A queue keeps the limit it was created with, and a policy can't raise it. The message bus keeps consuming from such a queue and logs a warning; recreate the queue to get the broker's default.
+- Earlier versions can't subscribe to a queue that was created without that limit. Recreate queues only after every instance is upgraded, or call `DeliveryLimit(2)` to stay compatible while versions are mixed or if you may need to roll back.
+- If quorum is the virtual host's default queue type, call `UseQuorumQueues()` so that the message bus treats the queue as one.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.

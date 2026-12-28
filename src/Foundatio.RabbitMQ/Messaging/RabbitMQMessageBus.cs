@@ -861,7 +861,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     /// exchange and not use the default one. Note that a queue can be dedicated to one or more routing keys.
     /// </summary>
     /// <param name="channel">channel</param>
-    /// <param name="keepDeliveryLimit">Whether to send x-delivery-limit even though the queue is not declared as a quorum queue.</param>
+    /// <param name="keepDeliveryLimit">Whether to declare the queue with the delivery limit that earlier versions sent.</param>
     private async Task<string> CreateQueueAsync(IChannel channel, bool keepDeliveryLimit = false)
     {
         // Set up the queue where the messages will reside - it requires the queue name and durability.
@@ -872,7 +872,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             : new Dictionary<string, object?>();
 
         // Only quorum queues accept this argument; for classic queues the message bus enforces the limit itself.
-        if (!_isQuorumQueue && !keepDeliveryLimit)
+        if (keepDeliveryLimit)
+            arguments.TryAdd("x-delivery-limit", _options.DeliveryLimit);
+        else if (!_isQuorumQueue)
             arguments.Remove("x-delivery-limit");
 
         if (!String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
@@ -942,13 +944,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     }
 
     /// <summary>
-    /// Earlier versions sent x-delivery-limit for every queue. The broker accepted it when quorum is the virtual host's default
-    /// queue type, which the message bus doesn't know about, and refuses to redeclare such a queue without it.
+    /// Earlier versions sent x-delivery-limit for every quorum queue, including those that are only quorum queues because of the
+    /// virtual host's default queue type, which the message bus doesn't know about. The broker refuses to redeclare them without it.
     /// </summary>
     private bool IsDeliveryLimitMismatch(OperationInterruptedException exception)
     {
-        return !_isQuorumQueue
-            && _options.Arguments?.ContainsKey("x-delivery-limit") is true
+        bool sentDeliveryLimit = _isQuorumQueue && _options.Arguments?.ContainsKey("x-delivery-limit") is true;
+
+        return !sentDeliveryLimit
             && exception.ShutdownReason is { ReplyCode: 406, ReplyText: { } replyText }
             && replyText.Contains("x-delivery-limit", StringComparison.Ordinal);
     }
