@@ -161,7 +161,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
             received.Enqueue(m.Data!);
-            if (m.Data == "sentinel")
+            if (String.Equals(m.Data, "sentinel"))
                 sentinelReceived.TrySetResult();
         }, TestCancellationToken);
         await messageBus.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
