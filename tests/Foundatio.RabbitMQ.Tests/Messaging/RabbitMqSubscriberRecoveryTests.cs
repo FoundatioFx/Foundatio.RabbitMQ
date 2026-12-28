@@ -150,6 +150,8 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await using var messageBus = new FailingConversionMessageBus(new RabbitMQMessageBusOptionsBuilder()
             .ConnectionString(fixture.MessagingConnectionString!)
             .Topic($"unreadable-topic-{Guid.NewGuid():N}")
+            .SubscriptionQueueName($"unreadable-queue-{Guid.NewGuid():N}")
+            .UseQuorumQueues()
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
             .DeadLetterUnreadableMessages()
             .LoggerFactory(Log)
