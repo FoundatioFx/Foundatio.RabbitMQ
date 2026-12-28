@@ -50,7 +50,7 @@ public class RabbitMqPublisherStartupTests(AspireFixture fixture, ITestOutputHel
         await using var subscriber = CreateMessageBus(connectionString, topic);
         await subscriber.SubscribeAsync<SimpleMessageA>(message =>
         {
-            if (message.Data == "undelayed")
+            if (String.Equals(message.Data, "undelayed"))
                 undelayedDelivered.Signal();
             else
                 Interlocked.Increment(ref delivered);
