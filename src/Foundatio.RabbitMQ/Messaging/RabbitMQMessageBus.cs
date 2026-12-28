@@ -396,12 +396,15 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private async Task DispatchAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
     {
         long retryCount = GetRetryCountFromHeader(envelope);
-        var message = ConvertToMessage(envelope);
 
         while (true)
         {
             try
             {
+                var message = ConvertToMessage(envelope);
+                if (retryCount > 0)
+                    message.Properties[XDeliveryCountHeader] = retryCount.ToString(CultureInfo.InvariantCulture);
+
                 await SendMessageToSubscribersAsync(message).AnyContext();
                 return;
             }
@@ -415,9 +418,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 _logger.LogInformation("Retrying message ({MessageId}): attempt {Attempt} of {MaxAttempts}",
                     envelope.BasicProperties.MessageId, retryCount + 1, _options.DeliveryLimit + 1);
             }
-
-            message = ConvertToMessage(envelope);
-            message.Properties[XDeliveryCountHeader] = retryCount.ToString(CultureInfo.InvariantCulture);
         }
     }
 
