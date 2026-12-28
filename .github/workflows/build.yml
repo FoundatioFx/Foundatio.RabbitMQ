@@ -11,6 +11,7 @@ jobs:
       FEEDZ_KEY: ${{ secrets.FEEDZ_KEY }}
     with:
       new-test-runner: true
+      compose-command: docker build -t foundatiorabbitmq-rabbitmq-delayed:latest build
 
   publish:
     needs: build

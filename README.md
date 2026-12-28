@@ -171,6 +171,8 @@ Contributions are welcome! Please feel free to submit a Pull Request. See our [d
 
 **Development Setup:**
 
+To run the integration suite locally, start Docker and build the delayed-exchange image from the repository root with `docker build -t foundatiorabbitmq-rabbitmq-delayed:latest build`.
+
 1. Clone the repository
 2. Open `Foundatio.RabbitMQ.slnx` in Visual Studio or VS Code
 3. Run `dotnet build` to build

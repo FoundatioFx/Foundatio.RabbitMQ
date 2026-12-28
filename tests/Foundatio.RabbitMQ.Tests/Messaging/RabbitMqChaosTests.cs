@@ -11,11 +11,25 @@ using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
 
+[Collection(nameof(RabbitMqTestCollection))]
 public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
-    : TestWithLoggingBase(output), IClassFixture<AspireFixture>
+    : TestWithLoggingBase(output)
 {
     private ChaosTestHelper? _chaos;
-    private ChaosTestHelper Chaos => _chaos ??= new(fixture.App, Log);
+    private ChaosTestHelper Chaos => _chaos ??= new(fixture, Log);
+
+    [Fact]
+    public async Task InitializeAsync_WithChaosSeed_StartsThreeMemberCluster()
+    {
+        // Arrange
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+
+        // Act
+        var runningNodes = await Chaos.GetRunningNodesAsync("chaos-1", TestCancellationToken);
+
+        // Assert
+        Assert.Equal(["rabbit@chaos1", "rabbit@chaos2", "rabbit@chaos3"], runningNodes.Order(StringComparer.Ordinal));
+    }
 
     [Fact]
     public async Task PublishAsync_DuringDiskAlarm_BlocksUntilAlarmClears()
@@ -50,6 +64,10 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
             catch (OperationCanceledException)
             {
                 _logger.LogInformation("Publish timed out during disk alarm (expected)");
+            }
+            catch (MessageBusException ex) when (ex.Message.Contains("publisher connection is blocked by broker", StringComparison.Ordinal))
+            {
+                _logger.LogInformation("Publish was rejected during disk alarm (expected)");
             }
 
             // Clear alarm and verify publish resumes
