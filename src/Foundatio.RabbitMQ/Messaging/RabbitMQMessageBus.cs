@@ -331,6 +331,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// A cancelled subscriber stays registered until its cancellation callback has run, but no longer receives messages.
+    /// Passing a message to it alone would count as handled, and the message would be lost.
+    /// </summary>
+    private bool HasActiveSubscribers => _subscribers.Any(s => !s.Value.CancellationToken.IsCancellationRequested);
+
     private async Task OnMessageAsync(object sender, BasicDeliverEventArgs envelope)
     {
         // Leave the message unacknowledged when it can no longer be handled so that the broker redelivers it.
@@ -349,7 +355,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _logger.LogTrace("OnMessageAsync({MessageId})", envelope.BasicProperties.MessageId);
 
-        if (_subscribers.IsEmpty)
+        if (!HasActiveSubscribers)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
             if (CanSettle(subscriberChannel, envelope))
@@ -403,7 +409,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             catch (Exception ex) when (ex is not OperationCanceledException && !_isQuorumQueue && retryCount < _options.DeliveryLimit && CanSettle(subscriberChannel, envelope))
             {
                 // Without subscribers the retry would count as handled, and a recovered channel can't settle this delivery.
-                if (_subscribers.IsEmpty || envelope.CancellationToken.IsCancellationRequested)
+                if (!HasActiveSubscribers || envelope.CancellationToken.IsCancellationRequested)
                     throw new OperationCanceledException("The subscription was closed before the message could be retried", ex);
 
                 retryCount++;
