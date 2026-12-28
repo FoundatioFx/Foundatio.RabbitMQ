@@ -177,7 +177,7 @@ public class RabbitMqDeliveryLimitTests(AspireFixture fixture, ITestOutputHelper
                 .NetworkRecoveryInterval(TimeSpan.FromSeconds(1)));
         await messageBus.SubscribeAsync<SimpleMessageA>(async _ =>
         {
-            if (Interlocked.Increment(ref invocations) == 1)
+            if (Interlocked.Increment(ref invocations) is 1)
             {
                 handling.SetResult();
                 await connectionDropped.Task.WaitAsync(timeout, TestCancellationToken);
