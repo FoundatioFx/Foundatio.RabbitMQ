@@ -1,9 +1,11 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
+using Microsoft.Extensions.Logging;
 using RabbitMQ.Client;
 using Xunit;
 
@@ -262,6 +264,32 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
 
         // Assert
         Assert.Equal(0, messageBus.ConnectionAttempts);
+    }
+
+    [Fact]
+    public async Task PublishAsync_WhenBrokerRefusesMessage_LogsErrorOnce()
+    {
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+
+        // Arrange
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(ConnectionString)
+            .Topic($"resilience-topic-{Guid.NewGuid():N}")
+            .LoggerFactory(Log));
+
+        // Act: without publisher confirms this appears to succeed, and nothing is published afterwards that could notice.
+        await messageBus.PublishAsync(new SimpleMessageA { Data = new string('x', 17 * 1024 * 1024) }, cancellationToken: TestCancellationToken);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        while (CountErrors() == 0 && !deadline.IsCancellationRequested)
+            await Task.Delay(20, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(1, CountErrors());
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "after" }, cancellationToken: TestCancellationToken);
+        Assert.Equal(1, CountErrors());
+
+        int CountErrors() => Log.LogEntries.ToArray().Count(e => e.LogLevel == LogLevel.Error && e.Message.Contains("PRECONDITION_FAILED"));
     }
 
     private Task<string> ReadAsync(Channel<string> received)
