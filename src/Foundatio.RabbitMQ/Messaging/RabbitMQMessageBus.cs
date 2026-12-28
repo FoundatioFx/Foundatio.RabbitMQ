@@ -532,69 +532,46 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         await _resiliencePolicy.ExecuteAsync(async _ =>
         {
-            while (true)
+            if (!_publisherReady.IsSet)
             {
-                await WaitForPublisherRecoveryAsync(cancellationToken).AnyContext();
+                if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
+                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
 
-                // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
-                // Consider channel pooling or batch publishing for high-throughput scenarios.
-                using (await _lock.LockAsync(cancellationToken).AnyContext())
+                _logger.LogDebug("Publisher waiting for connection recovery...");
+                try
                 {
-                    // The connection can be lost while this waits for the lock.
-                    if (IsPublisherRecovering)
-                        continue;
-
-                    var channel = _publisherChannel;
-                    if (channel is not { IsOpen: true })
-                    {
-                        if (_publisherConnection is not { IsOpen: true })
-                            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
-                        channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
-                    }
-
-                    // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
-                    // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
-                    if (_isPublisherBlocked)
-                        throw new MessageBusException(
-                            $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
-
-                    await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
-                    return;
+                    await _publisherReady.WaitAsync(cancellationToken)
+                        .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
+                }
+                catch (TimeoutException)
+                {
+                    throw new MessageBusException(
+                        $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
                 }
             }
-        }, cancellationToken).AnyContext();
-    }
 
-    // The client closes the connection shortly before it raises the shutdown event that resets the gate.
-    private bool IsPublisherRecovering => !_publisherReady.IsSet || _publisherConnection is { IsOpen: false };
-
-    private async Task WaitForPublisherRecoveryAsync(CancellationToken cancellationToken)
-    {
-        if (!IsPublisherRecovering)
-            return;
-
-        if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
-            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
-        _logger.LogDebug("Publisher waiting for connection recovery...");
-        using var timeoutCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCancellationTokenSource.CancelAfter(_options.PublishRecoveryTimeout);
-        try
-        {
-            while (IsPublisherRecovering)
+            // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
+            // Consider channel pooling or batch publishing for high-throughput scenarios.
+            using (await _lock.LockAsync(cancellationToken).AnyContext())
             {
-                if (_publisherReady.IsSet)
-                    await Task.Delay(TimeSpan.FromMilliseconds(10), timeoutCancellationTokenSource.Token).AnyContext();
+                var channel = _publisherChannel;
+                if (channel is not { IsOpen: true })
+                {
+                    if (_publisherConnection is not { IsOpen: true })
+                        throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
 
-                await _publisherReady.WaitAsync(timeoutCancellationTokenSource.Token).AnyContext();
+                    channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
+                }
+
+                // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
+                // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
+                if (_isPublisherBlocked)
+                    throw new MessageBusException(
+                        $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
+
+                await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new MessageBusException(
-                $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
-        }
+        }, cancellationToken).AnyContext();
     }
 
     protected virtual IMessage ConvertToMessage(BasicDeliverEventArgs envelope)
