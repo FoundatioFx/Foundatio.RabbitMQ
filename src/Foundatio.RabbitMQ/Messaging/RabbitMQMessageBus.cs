@@ -406,16 +406,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return false;
     }
 
-    /// <summary>
-    /// The base class skips subscribers whose message body can't be deserialized and reports the message as handled.
-    /// Subscribers to <see cref="IMessage"/> and <see cref="IMessage{T}"/> are called anyway and can read the raw data.
-    /// </summary>
-    private bool IsUnreadable(IMessage message)
-    {
-        return GetMessageSubscribers(message).Any(s => s.Type != typeof(IMessage) && s.GenericType is null)
-            && message.GetBody() is null;
-    }
-
     private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
     {
         // Rule 1: If the limit is negative, reject regardless of queue type
@@ -611,6 +601,16 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             }
 
         return message;
+    }
+
+    /// <summary>
+    /// The base class skips subscribers whose message body can't be deserialized and reports the message as handled.
+    /// Subscribers to <see cref="IMessage"/> and <see cref="IMessage{T}"/> are called anyway and can read the raw data.
+    /// </summary>
+    private bool IsUnreadable(IMessage message)
+    {
+        return GetMessageSubscribers(message).Any(s => s.Type != typeof(IMessage) && s.GenericType is null)
+            && message.GetBody() is null;
     }
 
     protected override async Task EnsureTopicCreatedAsync(CancellationToken cancellationToken)
