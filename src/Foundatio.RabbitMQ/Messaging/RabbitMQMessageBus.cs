@@ -532,32 +532,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         await _resiliencePolicy.ExecuteAsync(async _ =>
         {
-            if (!_publisherReady.IsSet)
-            {
-                if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
-                _logger.LogDebug("Publisher waiting for connection recovery...");
-                try
-                {
-                    await _publisherReady.WaitAsync(cancellationToken)
-                        .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
-                }
-                catch (TimeoutException)
-                {
-                    throw new MessageBusException(
-                        $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
-                }
-            }
-
             // PERF: Single lock serializes all publishes; with publisher confirms this limits throughput to 1 RTT.
             // Consider channel pooling or batch publishing for high-throughput scenarios.
-            using (await _lock.LockAsync(cancellationToken).AnyContext())
+            using (await LockPublisherAsync(cancellationToken).AnyContext())
             {
                 var channel = _publisherChannel;
                 if (channel is not { IsOpen: true })
                 {
-                    if (_publisherConnection is not { IsOpen: true })
+                    if (_publisherConnection is null)
                         throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
 
                     channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
@@ -572,6 +554,52 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
         }, cancellationToken).AnyContext();
+    }
+
+    private async Task<IDisposable> LockPublisherAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            await WaitForPublisherRecoveryAsync(cancellationToken).AnyContext();
+            var publisherLock = await _lock.LockAsync(cancellationToken).AnyContext();
+
+            // The connection can be lost while this waits for the lock.
+            if (_publisherReady.IsSet && _publisherConnection is not { IsOpen: false })
+                return publisherLock;
+
+            publisherLock.Dispose();
+        }
+    }
+
+    private async Task WaitForPublisherRecoveryAsync(CancellationToken cancellationToken)
+    {
+        // The client closes the connection shortly before it raises the shutdown event that resets the gate.
+        if (_publisherReady.IsSet && _publisherConnection is { IsOpen: false })
+        {
+            _publisherReady.Reset();
+
+            // Recovery may have finished before the reset, and then nothing else would open the gate again.
+            if (_publisherConnection is not { IsOpen: false })
+                _publisherReady.Set();
+        }
+
+        if (_publisherReady.IsSet)
+            return;
+
+        if (_options.PublishRecoveryTimeout <= TimeSpan.Zero)
+            throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+        _logger.LogDebug("Publisher waiting for connection recovery...");
+        try
+        {
+            await _publisherReady.WaitAsync(cancellationToken)
+                .WaitAsync(_options.PublishRecoveryTimeout, cancellationToken).AnyContext();
+        }
+        catch (TimeoutException)
+        {
+            throw new MessageBusException(
+                $"Publish failed: connection recovery did not complete within {_options.PublishRecoveryTimeout.TotalMilliseconds:F0}ms timeout.");
+        }
     }
 
     protected virtual IMessage ConvertToMessage(BasicDeliverEventArgs envelope)
