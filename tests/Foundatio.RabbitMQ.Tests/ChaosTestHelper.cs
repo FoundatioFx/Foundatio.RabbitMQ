@@ -153,6 +153,14 @@ public class ChaosTestHelper
     public Task<string> GetQuorumStatusAsync(string resourceName, string queue, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, $"rabbitmq-queues quorum_status {queue}", cancellationToken);
 
+    public async Task<string> CreateQuorumVirtualHostAsync(string resourceName, CancellationToken cancellationToken)
+    {
+        string virtualHost = $"quorum-{Guid.NewGuid():N}";
+        await DockerExecAsync(resourceName, $"rabbitmqctl add_vhost {virtualHost} --default-queue-type quorum", cancellationToken);
+        await DockerExecAsync(resourceName, $"rabbitmqctl set_permissions -p {virtualHost} guest .* .* .*", cancellationToken);
+        return $"{GetConnectionString(resourceName)}/{virtualHost}";
+    }
+
     private string ContainerName(string resourceName) => $"{_fixture.ContainerPrefix}-{resourceName}";
 
     private Task<string> DockerExecAsync(string resourceName, string command, CancellationToken cancellationToken)
