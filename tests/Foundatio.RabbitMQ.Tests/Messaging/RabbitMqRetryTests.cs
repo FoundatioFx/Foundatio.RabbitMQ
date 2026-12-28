@@ -187,6 +187,44 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task SubscribeAsync_WhenLastSubscriberIsCancelledDuringClassicHandler_KeepsTheMessage()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        Log.DefaultLogLevel = LogLevel.Trace;
+        var handling = NewSignal();
+        var fail = NewSignal();
+        var received = NewSignal();
+        bool returnedToQueue = false;
+        using var leaving = new CancellationTokenSource();
+
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<SimpleMessageA>(async _ =>
+        {
+            handling.TrySetResult();
+            await fail.Task;
+            throw new InvalidOperationException("Simulated handler failure");
+        }, leaving.Token);
+
+        // Cancellation callbacks run newest first, so the cancelled subscriber is still registered while this one runs.
+        await using var registration = leaving.Token.Register(() =>
+        {
+            fail.TrySetResult();
+            returnedToQueue = SpinWait.SpinUntil(() => Log.LogEntries.Any(e => e.Message.StartsWith("No subscribers", StringComparison.Ordinal)), TimeSpan.FromSeconds(10));
+        });
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+        await handling.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Act
+        await leaving.CancelAsync();
+
+        // Assert
+        Assert.True(returnedToQueue);
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+    }
+
+    [Fact]
     public async Task DisposeAsync_DuringClassicRetry_LeavesTheMessageInTheQueue()
     {
         // Arrange
