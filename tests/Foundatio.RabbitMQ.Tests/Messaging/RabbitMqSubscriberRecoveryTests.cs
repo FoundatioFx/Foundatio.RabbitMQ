@@ -61,17 +61,23 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
             if (String.Equals(m.Data, "slow") && Interlocked.Increment(ref slowInvocations) is 1)
-                releaseSlowHandler.Wait(TimeSpan.FromSeconds(100));
+                releaseSlowHandler.Wait(TestCancellationToken);
             else
                 received.Add(m.Data!);
         }, TestCancellationToken);
 
-        // Act
-        await messageBus.PublishAsync(new SimpleMessageA { Data = "slow" }, cancellationToken: TestCancellationToken);
+        try
+        {
+            // Act
+            await messageBus.PublishAsync(new SimpleMessageA { Data = "slow" }, cancellationToken: TestCancellationToken);
 
-        // Assert
-        await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(240));
-        releaseSlowHandler.Set();
+            // Assert: the slow handler still blocks the original consumer, so only a new subscription can receive this.
+            await PublishUntilReceivedAsync(messageBus, received, "after-timeout", TimeSpan.FromSeconds(240));
+        }
+        finally
+        {
+            releaseSlowHandler.Set();
+        }
     }
 
     [Fact]
