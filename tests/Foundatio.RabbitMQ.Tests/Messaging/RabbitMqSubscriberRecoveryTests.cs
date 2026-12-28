@@ -256,7 +256,7 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         // Act
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "last")
+            if (String.Equals(m.Data, "last"))
                 lastReceived.TrySetResult();
         }, TestCancellationToken);
 
