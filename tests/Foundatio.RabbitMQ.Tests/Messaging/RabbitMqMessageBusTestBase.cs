@@ -17,6 +17,7 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     protected readonly string _topic = $"test_topic_{DateTime.UtcNow.Ticks}";
     protected readonly string ConnectionString = connectionString;
     protected virtual bool UsesQuorumQueues => true;
+    protected override string ExpectedMessagingSystem => "rabbitmq";
 
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
@@ -423,9 +424,9 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     }
 
     [Fact]
-    public override Task PublishAsync_WithActiveActivity_SetsCorrelationIdToTraceIdAsync()
+    public override Task PublishAsync_WithActiveActivity_SetsCorrelationIdToTraceParentAsync()
     {
-        return base.PublishAsync_WithActiveActivity_SetsCorrelationIdToTraceIdAsync();
+        return base.PublishAsync_WithActiveActivity_SetsCorrelationIdToTraceParentAsync();
     }
 
     [Fact]
@@ -441,9 +442,9 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     }
 
     [Fact]
-    public override Task PublishAsync_WithoutActivity_WritesNoTraceContextAsync()
+    public override Task PublishAsync_WithReusedOptions_DoesNotChangeCallerOptionsAsync()
     {
-        return base.PublishAsync_WithoutActivity_WritesNoTraceContextAsync();
+        return base.PublishAsync_WithReusedOptions_DoesNotChangeCallerOptionsAsync();
     }
 
     [Fact]
@@ -507,8 +508,8 @@ public abstract class RabbitMqMessageBusTestBase(string connectionString, ITestO
     }
 
     [Fact]
-    public override Task SubscribeAsync_WithLinkOnlyMode_StartsNewTraceWithLinkAsync()
+    public override Task SubscribeAsync_WithHierarchicalCorrelationId_ContinuesTraceAsync()
     {
-        return base.SubscribeAsync_WithLinkOnlyMode_StartsNewTraceWithLinkAsync();
+        return base.SubscribeAsync_WithHierarchicalCorrelationId_ContinuesTraceAsync();
     }
 }
