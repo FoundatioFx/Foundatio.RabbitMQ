@@ -408,7 +408,7 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
         await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
 
         // Act
-        using var publishCts = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        using var publishCts = new CancellationTokenSource();
         int publishCount = 0;
 
         var publishTask = Task.Run(async () =>
@@ -435,34 +435,27 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
             }
         }, publishCts.Token);
 
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
-            foreach (string node in new[] { "chaos-1", "chaos-2", "chaos-3" })
-            {
-                try
-                {
-                    await Chaos.StopNodeAsync(node, TestCancellationToken);
-                    await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-                }
-                finally
-                {
-                    using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-                    await Chaos.StartNodeAsync(node, restore.Token);
-                    await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), restore.Token);
-                }
-            }
+        await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
 
-            await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-        }
-        finally
+        string[] nodeOrder = ["chaos-1", "chaos-2", "chaos-3"];
+        foreach (string node in nodeOrder)
         {
-            await publishCts.CancelAsync();
-            try
-            {
-                await publishTask.WaitAsync(TimeSpan.FromSeconds(15), TestCancellationToken);
-            }
-            catch (OperationCanceledException) when (publishCts.IsCancellationRequested) { }
+            _logger.LogInformation("Rolling restart: stopping {Node}", node);
+            await Chaos.StopNodeAsync(node, TestCancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
+
+            _logger.LogInformation("Rolling restart: starting {Node}", node);
+            await Chaos.StartNodeAsync(node, TestCancellationToken);
+            await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), TestCancellationToken);
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
+        await publishCts.CancelAsync();
+
+        try { await publishTask; }
+        catch (OperationCanceledException)
+        {
+            _logger.LogDebug("Publish task cancelled during shutdown (expected)");
         }
 
         await Task.Delay(TimeSpan.FromSeconds(3), TestCancellationToken);
@@ -526,8 +519,7 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
         finally
         {
             releaseHandler.TrySetResult();
-            using var restore = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-            await Chaos.SetBrokerRunningAsync("chaos-3", true, restore.Token);
+            await Chaos.SetBrokerRunningAsync("chaos-3", true, TestCancellationToken);
         }
 
         RabbitMQMessageBus CreateSubscriber(string node) => new(options => options
