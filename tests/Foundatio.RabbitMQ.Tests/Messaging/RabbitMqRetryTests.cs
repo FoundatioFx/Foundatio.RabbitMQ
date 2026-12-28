@@ -38,10 +38,10 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var healthySubscriber = CreateBus($"{_queueName}-healthy");
         await failingSubscriber.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "sentinel")
+            if (String.Equals(m.Data, "sentinel"))
                 return;
 
-            if (Interlocked.Increment(ref attempts) == 1)
+            if (Interlocked.Increment(ref attempts) is 1)
                 throw new InvalidOperationException("Simulated handler failure");
 
             retried.TrySetResult();
@@ -49,7 +49,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await healthySubscriber.SubscribeAsync<SimpleMessageA>(m =>
         {
             healthyDeliveries.Enqueue(m.Data!);
-            if (m.Data == "sentinel")
+            if (String.Equals(m.Data, "sentinel"))
                 sentinelReceived.TrySetResult();
         }, TestCancellationToken);
 
@@ -76,7 +76,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
         {
             deliveries.Enqueue((m.UniqueId, m.Properties.TryGetValue(DeliveryCountHeader, out string? count) ? count : null));
-            if (deliveries.Count == 1)
+            if (deliveries.Count is 1)
                 throw new InvalidOperationException("Simulated handler failure");
 
             succeeded.TrySetResult();
@@ -86,7 +86,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "original" }, TestCancellationToken);
         await succeeded.Task.WaitAsync(_timeout, TestCancellationToken);
         await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "sentinel" }, TestCancellationToken);
-        await WaitUntilAsync(() => deliveries.Any(d => d.MessageId == "sentinel"));
+        await WaitUntilAsync(() => deliveries.Any(d => String.Equals(d.MessageId, "sentinel")));
 
         // Assert
         Assert.Equal([("original", null), ("original", "1")], deliveries.Take(2));
@@ -108,7 +108,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var messageBus = CreateBus();
         await messageBus.SubscribeAsync<SimpleMessageA>(m =>
         {
-            if (m.Data == "sentinel")
+            if (String.Equals(m.Data, "sentinel"))
             {
                 sentinelReceived.TrySetResult();
                 return;
@@ -125,7 +125,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var connection = await ConnectAsync();
         await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
         await channel.BasicPublishAsync(_topic, String.Empty, mandatory: false, properties, "{\"Data\":\"poisoned\"}"u8.ToArray(), TestCancellationToken);
-        await WaitUntilAsync(() => Log.LogEntries.Any(e => e.LogLevel == LogLevel.Warning && e.Message.Contains("poisoned") && e.Message.Contains("3 attempts")));
+        await WaitUntilAsync(() => Log.LogEntries.Any(e => e.LogLevel is LogLevel.Warning && e.Message.Contains("poisoned") && e.Message.Contains("3 attempts")));
         await messageBus.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
         await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
 
@@ -215,7 +215,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var messageBus = CreateBus();
         await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
         {
-            if (Interlocked.Increment(ref attempts) == 1)
+            if (Interlocked.Increment(ref attempts) is 1)
             {
                 messageBus.SimulatePublisherConnectionLost();
                 throw new InvalidOperationException("Simulated handler failure");
@@ -306,7 +306,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await using var messageBus = CreateBus();
         await messageBus.SubscribeAsync<SimpleMessageA>(async _ =>
         {
-            if (Interlocked.Increment(ref attempts) == 2)
+            if (Interlocked.Increment(ref attempts) is 2)
             {
                 retrying.TrySetResult();
                 await disposing.Task.WaitAsync(_timeout, CancellationToken.None);
