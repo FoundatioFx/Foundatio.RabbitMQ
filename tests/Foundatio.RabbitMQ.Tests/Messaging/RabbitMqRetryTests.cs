@@ -201,7 +201,7 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         await received.Task.WaitAsync(_timeout, TestCancellationToken);
 
         // Assert
-        Assert.Equal(exchangeExists ? 0 : 1, Log.LogEntries.Count(e => e.LogLevel == LogLevel.Error && e.Message.Contains(deadLetterExchange)));
+        Assert.Equal(exchangeExists ? 0 : 1, Log.LogEntries.Count(e => e.LogLevel is LogLevel.Error && e.Message.Contains(deadLetterExchange)));
     }
 
     [Fact]
