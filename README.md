@@ -109,7 +109,7 @@ What to expect:
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
-### Retries
+### Retries and Dead-Lettering
 
 With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retried up to `DeliveryLimit` times (default 2):
 
@@ -117,6 +117,11 @@ With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retr
 - **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other subscribers of the topic never see the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
 
 Every handler on the message bus that matches the message runs again, including those that succeeded. The `x-delivery-count` property holds the number of the retry and is absent on the first attempt.
+
+When the retries are exhausted, the message is rejected **without requeueing**. The broker then dead-letters it to the exchange configured with `DeadLetterExchange(...)` or a policy, and drops it when there is none. Configure a dead-letter exchange for every queue whose messages must not be lost.
+
+- Don't route the dead-letter exchange back to the same topic: every message that keeps failing then loops forever, because RabbitMQ doesn't break dead-letter cycles for rejected messages.
+- A message whose body can't be deserialized is logged and acknowledged without calling the handler, so it is neither retried nor dead-lettered.
 
 ### OpenTelemetry
 

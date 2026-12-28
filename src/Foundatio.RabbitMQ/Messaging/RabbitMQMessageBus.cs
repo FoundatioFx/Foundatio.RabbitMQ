@@ -445,34 +445,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _logger.LogDebug("Processing message ({MessageId}) with delivery count {DeliveryCount} of {DeliveryLimit} (Queue type: {QueueType})",
             envelope.BasicProperties.MessageId, retryCount, _options.DeliveryLimit, _isQuorumQueue ? "quorum" : "classic");
 
-        // Rule 3: Handle messages that have exceeded the delivery limit (DispatchAsync already used up the retries on classic queues)
+        // Rule 3: The retries are exhausted (on classic queues DispatchAsync already used them up). Reject without requeueing,
+        // so that the broker dead-letters the message, or drops it when no dead-letter exchange is configured.
         if (!_isQuorumQueue || retryCount >= _options.DeliveryLimit)
         {
-            if (_isQuorumQueue)
-            {
-                // Check if we're significantly over the limit (suggests broker config mismatch)
-                if (retryCount >= _options.DeliveryLimit + 1)
-                {
-                    _logger.LogWarning(
-                        "Quorum queue message ({MessageId}) delivery count ({DeliveryCount}) is over configured limit ({DeliveryLimit})",
-                        envelope.BasicProperties.MessageId, retryCount, _options.DeliveryLimit);
-                    await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-                }
-                else
-                {
-                    _logger.LogDebug(
-                        "Quorum queue message ({MessageId}) has exceeded delivery limit ({DeliveryLimit}): Rejecting to let broker handle",
-                        envelope.BasicProperties.MessageId, _options.DeliveryLimit);
-                    await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
-                }
-            }
-            else
-            {
-                _logger.LogWarning("Dropping classic queue message ({MessageId}) after {Attempts} attempts",
-                    envelope.BasicProperties.MessageId, Math.Max(retryCount, _options.DeliveryLimit) + 1);
-                await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-            }
-
+            _logger.LogWarning("Rejecting message ({MessageId}) without requeueing after {Attempts} attempts",
+                envelope.BasicProperties.MessageId, Math.Max(retryCount, _options.DeliveryLimit) + 1);
+            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, false).AnyContext();
             return;
         }
 
