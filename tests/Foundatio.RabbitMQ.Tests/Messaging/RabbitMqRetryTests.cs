@@ -178,6 +178,32 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.Equal(2, Volatile.Read(ref attempts));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WithDeadLetterExchange_LogsErrorOnlyWhenItIsMissing(bool exchangeExists)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"{_topic}-dead";
+        var received = NewSignal();
+
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        if (exchangeExists)
+            await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = CreateBus(configure: o => o.DeadLetterExchange(deadLetterExchange));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(exchangeExists ? 0 : 1, Log.LogEntries.Count(e => e.LogLevel == LogLevel.Error && e.Message.Contains(deadLetterExchange)));
+    }
+
     [Fact]
     public async Task SubscribeAsync_WhenPublisherIsUnavailable_StillRetriesClassicMessage()
     {
