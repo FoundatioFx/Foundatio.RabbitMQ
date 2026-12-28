@@ -200,7 +200,7 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
             .Build());
         messageBus.OnConnected = connection => connection.ConnectionShutdownAsync += (_, e) =>
         {
-            if (e.Initiator == ShutdownInitiator.Application)
+            if (e.Initiator is ShutdownInitiator.Application)
                 return Task.CompletedTask;
 
             connectionLost.TrySetResult();
