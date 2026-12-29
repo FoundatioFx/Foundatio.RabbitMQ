@@ -109,6 +109,15 @@ What to expect:
 - A running handler delays both the broker's cancel notification and the reconnect after a dropped connection, because the client waits for it to finish. Keep handlers shorter than the acknowledgement timeout, or raise `consumer_timeout`.
 - For durable subscribers on a cluster, prefer quorum queues (`UseQuorumQueues()`). A classic queue lives on a single node and is unavailable while that node restarts.
 
+### Retries
+
+With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retried up to `DeliveryLimit` times (default 2):
+
+- **Quorum queues:** the broker redelivers the message, possibly to another instance that shares the queue.
+- **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other queues on the topic never get the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
+
+Every handler on the message bus that matches the message runs again, including those that succeeded. The `x-delivery-count` property holds the number of the retry and is absent on the first attempt.
+
 ### OpenTelemetry
 
 Foundatio automatically propagates W3C trace context (`traceparent` / `tracestate`) through message headers. On publish, the current `Activity.Id` is stored as the message's `CorrelationId`; on receive, Foundatio starts a new `Activity` parented to that ID, linking consumer spans back to the publisher's trace.

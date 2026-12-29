@@ -19,7 +19,6 @@ namespace Foundatio.Messaging;
 public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 {
     private const string XDeliveryCountHeader = "x-delivery-count";
-    private const string XOriginalMessageIdHeader = "x-original-message-id";
     private const string PriorityPropertyKey = "Priority";
     private static readonly Version _delayedExchangePluginIncompatibleVersion = new(4, 3);
     private static readonly Version _globalQosRemovedVersion = new(4, 3);
@@ -288,6 +287,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// A cancelled subscriber stays registered until its cancellation callback has run, but no longer receives messages.
+    /// Passing a message to it alone would count as handled, and the message would be lost.
+    /// </summary>
+    private bool HasActiveSubscribers => _subscribers.Any(s => !s.Value.CancellationToken.IsCancellationRequested);
+
     private async Task OnMessageAsync(object sender, BasicDeliverEventArgs envelope)
     {
         // Leave the message unacknowledged when it can no longer be handled so that the broker redelivers it.
@@ -306,7 +311,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _logger.LogTrace("OnMessageAsync({MessageId})", envelope.BasicProperties.MessageId);
 
-        if (_subscribers.IsEmpty)
+        if (!HasActiveSubscribers)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
             if (CanSettle(subscriberChannel, envelope))
@@ -317,8 +322,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         try
         {
-            var message = ConvertToMessage(envelope);
-            await SendMessageToSubscribersAsync(message).AnyContext();
+            await DispatchAsync(envelope, subscriberChannel).AnyContext();
 
             if (CanSettle(subscriberChannel, envelope))
                 await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
@@ -339,6 +343,38 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             _logger.LogError(ex, "Error handling message ({MessageId}): {Message}", envelope.BasicProperties.MessageId, ex.Message);
             if (CanSettle(subscriberChannel, envelope))
                 await HandleDeliveryLimitsAsync(envelope, subscriberChannel).AnyContext();
+        }
+    }
+
+    /// <summary>
+    /// Passes the message to the subscribers. On classic queues a failed message is passed to them again until
+    /// <see cref="RabbitMQMessageBusOptions.DeliveryLimit"/> is reached; on quorum queues the broker redelivers it.
+    /// </summary>
+    private async Task DispatchAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
+    {
+        long retryCount = GetRetryCountFromHeader(envelope);
+
+        while (true)
+        {
+            try
+            {
+                var message = ConvertToMessage(envelope);
+                if (retryCount > 0)
+                    message.Properties[XDeliveryCountHeader] = retryCount.ToString(CultureInfo.InvariantCulture);
+
+                await SendMessageToSubscribersAsync(message).AnyContext();
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !_isQuorumQueue && retryCount < _options.DeliveryLimit && CanSettle(subscriberChannel, envelope))
+            {
+                // Without subscribers the retry would count as handled, and a recovered channel can't settle this delivery.
+                if (!HasActiveSubscribers || envelope.CancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException("The subscription was closed before the message could be retried", ex);
+
+                retryCount++;
+                _logger.LogInformation("Retrying message ({MessageId}): attempt {Attempt} of {MaxAttempts}",
+                    envelope.BasicProperties.MessageId, retryCount + 1, _options.DeliveryLimit + 1);
+            }
         }
     }
 
@@ -372,8 +408,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _logger.LogDebug("Processing message ({MessageId}) with delivery count {DeliveryCount} of {DeliveryLimit} (Queue type: {QueueType})",
             envelope.BasicProperties.MessageId, retryCount, _options.DeliveryLimit, _isQuorumQueue ? "quorum" : "classic");
 
-        // Rule 3: Handle messages that have exceeded the delivery limit
-        if (retryCount >= _options.DeliveryLimit)
+        // Rule 3: Handle messages that have exceeded the delivery limit (DispatchAsync already used up the retries on classic queues)
+        if (!_isQuorumQueue || retryCount >= _options.DeliveryLimit)
         {
             if (_isQuorumQueue)
             {
@@ -395,9 +431,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             }
             else
             {
-                _logger.LogDebug(
-                    "Classic queue message ({MessageId}) has reached the delivery limit of {DeliveryLimit}: Acknowledging message",
-                    envelope.BasicProperties.MessageId, _options.DeliveryLimit);
+                _logger.LogWarning("Dropping classic queue message ({MessageId}) after {Attempts} attempts",
+                    envelope.BasicProperties.MessageId, Math.Max(retryCount, _options.DeliveryLimit) + 1);
                 await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
             }
 
@@ -405,57 +440,15 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
 
         // Rule 4: Handle messages under the delivery limit
-        if (_isQuorumQueue)
-        {
-            _logger.LogDebug(
-                "Quorum queue message ({MessageId}) under delivery limit: Rejecting for broker-managed redelivery",
-                envelope.BasicProperties.MessageId);
-            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
-        }
-        else
-        {
-            await RepublishMessageWithIncrementedDeliveryCountAsync(envelope, subscriberChannel, retryCount).AnyContext();
-        }
-    }
-
-    private async Task RepublishMessageWithIncrementedDeliveryCountAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel, long currentRetryCount)
-    {
-        string? originalMessageId = GetOriginalMessageIdFromHeader(envelope);
-        var properties = new BasicProperties(envelope.BasicProperties)
-        {
-            MessageId = Guid.NewGuid().ToString("N")
-        };
-
-        var headers = new Dictionary<string, object?>(envelope.BasicProperties.Headers ?? new Dictionary<string, object?>())
-        {
-            [XDeliveryCountHeader] = currentRetryCount + 1,
-            [XOriginalMessageIdHeader] = originalMessageId
-        };
-
-        if (!String.IsNullOrEmpty(Activity.Current?.TraceStateString))
-            headers["TraceState"] = Activity.Current.TraceStateString;
-
-        properties.Headers = headers;
-
-        try
-        {
-            await EnsureTopicCreatedAsync(envelope.CancellationToken).AnyContext();
-            await PublishMessageAsync(envelope.Exchange, envelope.RoutingKey, envelope.Body, properties, envelope.CancellationToken).AnyContext();
-            await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-
-            _logger.LogDebug("Republished classic queue message ({MessageId}) (OriginalMessageId={OriginalMessageId}) with delivery count {DeliveryCount}",
-                envelope.BasicProperties.MessageId, originalMessageId, currentRetryCount + 1);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to republish message ({MessageId}), acknowledging to prevent infinite retry", envelope.BasicProperties.MessageId);
-            await subscriberChannel.BasicAckAsync(envelope.DeliveryTag, false).AnyContext();
-        }
+        _logger.LogDebug(
+            "Quorum queue message ({MessageId}) under delivery limit: Rejecting for broker-managed redelivery",
+            envelope.BasicProperties.MessageId);
+        await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
     }
 
     /// <summary>
     /// For quorum queues: x-delivery-count is set by broker (1 on first redelivery, absent on the first attempt)
-    /// For classic queues: x-delivery-count is only present if we added it during previous requeue
+    /// For classic queues: x-delivery-count is only present if an earlier version republished the message as a retry
     /// </summary>
     private static long GetRetryCountFromHeader(BasicDeliverEventArgs envelope)
     {
@@ -467,22 +460,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         }
 
         return retryCount;
-    }
-
-    private static string? GetOriginalMessageIdFromHeader(BasicDeliverEventArgs envelope)
-    {
-        if (envelope.BasicProperties.Headers?.TryGetValue(XOriginalMessageIdHeader, out object? xOriginalMessageId) is true)
-        {
-            return xOriginalMessageId switch
-            {
-                string str => str,
-                byte[] bytes => Encoding.UTF8.GetString(bytes),
-                null => envelope.BasicProperties.MessageId,
-                _ => xOriginalMessageId.ToString() ?? envelope.BasicProperties.MessageId
-            };
-        }
-
-        return envelope.BasicProperties.MessageId;
     }
 
     private async Task PublishMessageAsync(string exchange, string routingKey, ReadOnlyMemory<byte> body, BasicProperties properties, CancellationToken cancellationToken)
