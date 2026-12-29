@@ -101,6 +101,40 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
+    public async Task DisposeAsync_WhileFirstSubscribeIsConnecting_LeavesNoConnectionOpen()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var connected = new TaskCompletionSource<IConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var allowSubscribing = new ManualResetEventSlim();
+
+        await using var messageBus = CreateInterceptedBus($"recovery-first-{Guid.NewGuid():N}");
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "opens the publisher connection" }, cancellationToken: TestCancellationToken);
+        messageBus.OnConnected = connection =>
+        {
+            connected.SetResult(connection);
+            allowSubscribing.Wait(TimeSpan.FromSeconds(10), TestCancellationToken);
+        };
+        var subscribe = messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken);
+        var subscriberConnection = await connected.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Act
+        var isOpenAfterDispose = DisposeAndCheckConnectionAsync();
+        await Task.WhenAny(isOpenAfterDispose, Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken));
+        allowSubscribing.Set();
+
+        // Assert
+        Assert.False(await isOpenAfterDispose.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken));
+        await Assert.ThrowsAnyAsync<Exception>(() => subscribe);
+
+        async Task<bool> DisposeAndCheckConnectionAsync()
+        {
+            await messageBus.DisposeAsync();
+            return subscriberConnection.IsOpen;
+        }
+    }
+
+    [Fact]
     public async Task DisposeAsync_WhenMessageArrivesBeforeSubscriptionCloses_LeavesUnhandledMessageInQueue()
     {
         // Arrange
