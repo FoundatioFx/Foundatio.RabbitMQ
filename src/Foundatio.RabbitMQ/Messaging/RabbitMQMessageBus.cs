@@ -511,14 +511,21 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Consider channel pooling or batch publishing for high-throughput scenarios.
             using (await _lock.LockAsync(cancellationToken).AnyContext())
             {
-                if (_publisherChannel is not { IsOpen: true } channel)
-                    throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
-
                 // Fail fast on broker resource alarms -- retrying would add pressure to a constrained broker.
                 // Unlike connection drops (which use the recovery gate to wait), blocked state has no recovery signal timing.
+                // Checked before recreating the channel, because the broker does not answer that request while it blocks the connection.
                 if (_isPublisherBlocked)
                     throw new MessageBusException(
                         $"Cannot publish: publisher connection is blocked by broker ({_publisherBlockedReason ?? "resource alarm"})");
+
+                var channel = _publisherChannel;
+                if (channel is not { IsOpen: true })
+                {
+                    if (_publisherConnection is not { IsOpen: true })
+                        throw new MessageBusException("Cannot publish: publisher channel is closed or unavailable.");
+
+                    channel = await RecreatePublisherChannelAsync(cancellationToken).AnyContext();
+                }
 
                 await channel.BasicPublishAsync(exchange, routingKey, mandatory: false, properties, body, cancellationToken: cancellationToken);
             }
@@ -605,8 +612,44 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 await CreateRegularExchangeAsync(_publisherChannel).AnyContext();
             }
 
+            _publisherChannel.ChannelShutdownAsync += OnPublisherChannelShutdownAsync;
             _logger.LogTrace("The unique channel number for the publisher is : {ChannelNumber}", _publisherChannel.ChannelNumber);
         }
+    }
+
+    private async Task<IChannel> RecreatePublisherChannelAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Recreating the publisher channel");
+
+        var channel = await CreatePublisherChannelAsync(cancellationToken).AnyContext();
+        try
+        {
+            await DeclareExchangeAsync(channel).AnyContext();
+        }
+        catch
+        {
+            await channel.DisposeAsync().AnyContext();
+            throw;
+        }
+
+        channel.ChannelShutdownAsync += OnPublisherChannelShutdownAsync;
+        var closedChannel = _publisherChannel;
+        _publisherChannel = channel;
+
+        if (closedChannel is not null)
+            await closedChannel.DisposeAsync().AnyContext();
+
+        return channel;
+    }
+
+    private Task OnPublisherChannelShutdownAsync(object sender, ShutdownEventArgs e)
+    {
+        // A lost connection also closes the channel, which the connection's shutdown handler reports.
+        if (e.Initiator is ShutdownInitiator.Application || _publisherConnection is not { IsOpen: true })
+            return Task.CompletedTask;
+
+        _logger.LogError("Publisher channel was closed by the broker ({ReplyCode} {ReplyText}). The message that caused this was not delivered; PublishAsync only throws for it with PublisherConfirmsEnabled()", e.ReplyCode, e.ReplyText);
+        return Task.CompletedTask;
     }
 
     private Task OnPublisherConnectionOnCallbackExceptionAsync(object sender, CallbackExceptionEventArgs e)
@@ -1095,6 +1138,15 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     {
         return OnPublisherConnectionOnConnectionRecoveryErrorAsync(this,
             new ConnectionRecoveryErrorEventArgs(new Exception("Simulated recovery failure")));
+    }
+
+    /// <summary>
+    /// Simulates a broker resource alarm blocking the publisher connection for testing.
+    /// Subsequent publishes fail fast until the connection is unblocked.
+    /// </summary>
+    internal Task SimulatePublisherConnectionBlockedAsync()
+    {
+        return OnPublisherConnectionOnConnectionBlockedAsync(this, new ConnectionBlockedEventArgs("Simulated resource alarm"));
     }
 
     /// <summary>
