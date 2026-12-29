@@ -95,13 +95,14 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     protected override async Task EnsureTopicSubscriptionAsync(CancellationToken cancellationToken)
     {
-        if (_subscription is { IsHealthy: true })
-            return;
-
-        await EnsureTopicCreatedAsync(cancellationToken).AnyContext();
-
+        // Checked under the lock so that StopConsumingAsync can't close a subscription this call found healthy.
         using (await _subscriberLock.LockAsync(cancellationToken).AnyContext())
         {
+            if (_subscription is { IsHealthy: true })
+                return;
+
+            await EnsureTopicCreatedAsync(cancellationToken).AnyContext();
+
             if (_subscription is null)
                 await CreateSubscriptionAsync(cancellationToken).AnyContext();
             else
@@ -300,7 +301,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         var subscriberChannel = subscription.Channel;
 
-        using var _ = _logger.BeginScope(s => s
+        using var scope = _logger.BeginScope(s => s
             .Property("MessageId", envelope.BasicProperties.MessageId)
             .Property("DeliveryTag", envelope.DeliveryTag));
 
@@ -309,8 +310,10 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_subscribers.IsEmpty)
         {
             _logger.LogTrace("No subscribers ({MessageId})", envelope.BasicProperties.MessageId);
+
+            // Runs in the background because closing the subscription waits for this handler to finish first.
             if (CanSettle(subscriberChannel, envelope))
-                await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+                _ = Task.Run(() => StopConsumingAsync(subscription, envelope));
 
             return;
         }
@@ -963,6 +966,33 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
             if (DetachSubscription() is { } subscription)
                 await subscription.Connection.DisposeAsync().AnyContext();
+        }
+    }
+
+    /// <summary>
+    /// Closes a subscription that has no subscribers left, because the broker would keep redelivering its messages.
+    /// Closing it returns the unhandled message to the queue. The next <see cref="EnsureTopicSubscriptionAsync"/> call
+    /// creates a new subscription.
+    /// </summary>
+    private async Task StopConsumingAsync(Subscription idle, BasicDeliverEventArgs unhandled)
+    {
+        using (await _subscriberLock.LockAsync().AnyContext())
+        {
+            if (!ReferenceEquals(_subscription, idle))
+                return;
+
+            // A new subscriber may have joined since the message arrived.
+            if (!_subscribers.IsEmpty)
+            {
+                if (CanSettle(idle.Channel, unhandled))
+                    await idle.Channel.BasicRejectAsync(unhandled.DeliveryTag, true).AnyContext();
+
+                return;
+            }
+
+            _logger.LogInformation("Stopped consuming because there are no subscribers left");
+            DetachSubscription();
+            await DisposeStaleConnectionAsync(idle.Connection).AnyContext();
         }
     }
 
