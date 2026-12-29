@@ -142,7 +142,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // The broker closes the channel when it refuses a declaration.
             await channel.DisposeAsync().AnyContext();
             channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
-            channel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
             queueName = await CreateQueueAsync(channel, keepDeliveryLimit: true).AnyContext();
 
             _logger.LogWarning("Queue {QueueName} was declared by an earlier version with a delivery limit that stays in effect until the queue is recreated. Call UseQuorumQueues() and set the same value with DeliveryLimit() to keep it and suppress this warning ({ReplyText})",
