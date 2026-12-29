@@ -132,7 +132,21 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
 
         await DeclareExchangeAsync(channel).AnyContext();
-        string queueName = await CreateQueueAsync(channel).AnyContext();
+        string queueName;
+        try
+        {
+            queueName = await CreateQueueAsync(channel).AnyContext();
+        }
+        catch (OperationInterruptedException ex) when (IsDeliveryLimitMismatch(ex))
+        {
+            // The broker closes the channel when it refuses a declaration.
+            await channel.DisposeAsync().AnyContext();
+            channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
+            queueName = await CreateQueueAsync(channel, keepDeliveryLimit: true).AnyContext();
+
+            _logger.LogWarning("Queue {QueueName} was declared by an earlier version with a delivery limit that stays in effect until the queue is recreated. Call UseQuorumQueues() and set the same value with DeliveryLimit() to keep it and suppress this warning ({ReplyText})",
+                queueName, ex.ShutdownReason?.ReplyText);
+        }
 
         // Set QoS (Quality of Service) settings for the consumer
         if (_options.PrefetchCount > 0 || _options.PrefetchSize > 0)
@@ -809,7 +823,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     /// exchange and not use the default one. Note that a queue can be dedicated to one or more routing keys.
     /// </summary>
     /// <param name="channel">channel</param>
-    private async Task<string> CreateQueueAsync(IChannel channel)
+    /// <param name="keepDeliveryLimit">Whether to declare the queue with the delivery limit that earlier versions sent.</param>
+    private async Task<string> CreateQueueAsync(IChannel channel, bool keepDeliveryLimit = false)
     {
         // Set up the queue where the messages will reside - it requires the queue name and durability.
         // Durable (the queue will survive a broker restart)
@@ -817,6 +832,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         var arguments = _options.Arguments is not null
             ? new Dictionary<string, object?>(_options.Arguments)
             : new Dictionary<string, object?>();
+
+        // Only quorum queues accept this argument; for classic queues the message bus enforces the limit itself.
+        if (keepDeliveryLimit)
+            arguments.TryAdd("x-delivery-limit", _options.DeliveryLimit);
+        else if (!_isQuorumQueue)
+            arguments.Remove("x-delivery-limit");
 
         if (!String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
         {
@@ -882,6 +903,19 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         await channel.QueueBindAsync(queueName, _options.Topic, String.Empty).AnyContext();
 
         return queueName;
+    }
+
+    /// <summary>
+    /// Earlier versions sent x-delivery-limit for every quorum queue, including those that are only quorum queues because of the
+    /// virtual host's default queue type, which the message bus doesn't know about. The broker refuses to redeclare them without it.
+    /// </summary>
+    private bool IsDeliveryLimitMismatch(OperationInterruptedException exception)
+    {
+        bool sentDeliveryLimit = _isQuorumQueue && _options.Arguments?.ContainsKey("x-delivery-limit") is true;
+
+        return !sentDeliveryLimit
+            && exception.ShutdownReason is { ReplyCode: 406, ReplyText: { } replyText }
+            && replyText.Contains("x-delivery-limit", StringComparison.Ordinal);
     }
 
     private async Task ClosePublisherConnectionAsync()
