@@ -345,17 +345,91 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await PublishUntilReceivedAsync(messageBus, received, "after-cancel", _resumeTimeout);
     }
 
+    [Theory]
+    [InlineData(true)] // The message bus replaced the subscription
+    [InlineData(false)] // The client recovered the connection
+    public async Task SubscribeAsync_WhenConnectionLossIsReportedLate_ResumesAfterNextCancellation(bool isReplaced)
+    {
+        // Arrange
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+        string connectionString = Chaos.GetConnectionString("chaos-1");
+        string queueName = $"recovery-late-{Guid.NewGuid():N}";
+        string topic = $"recovery-topic-{Guid.NewGuid():N}";
+        var received = new ConcurrentBag<string>();
+        var connections = new ConcurrentQueue<IConnection>();
+        var connectionLost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reportConnectionLoss = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connectionLossReported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connectionRecovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var publisher = CreateDurableBus(connectionString, queueName, topic: topic);
+        await using var messageBus = CreateInterceptedBus(queueName, connectionString: connectionString, topic: topic,
+            networkRecoveryInterval: isReplaced ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(1));
+        await messageBus.PublishAsync(new SimpleMessageB { Data = "connect the publisher" }, cancellationToken: TestCancellationToken);
+        messageBus.OnConnected = connection =>
+        {
+            connections.Enqueue(connection);
+            if (connections.Count > 1)
+                return;
+
+            // This handler runs before the one of the message bus, so it holds that one back.
+            connection.ConnectionShutdownAsync += async (_, _) =>
+            {
+                connectionLost.TrySetResult();
+                await reportConnectionLoss.Task;
+            };
+        };
+        await messageBus.SubscribeAsync<SimpleMessageA>(m => received.Add(m.Data!), TestCancellationToken);
+        var subscriberConnection = Assert.Single(connections);
+        subscriberConnection.ConnectionShutdownAsync += (_, _) =>
+        {
+            connectionLossReported.TrySetResult();
+            return Task.CompletedTask;
+        };
+        subscriberConnection.RecoverySucceededAsync += (_, _) =>
+        {
+            connectionRecovered.TrySetResult();
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await Chaos.CloseAllConnectionsAsync("chaos-1", TestCancellationToken);
+            await connectionLost.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+            if (isReplaced)
+                await messageBus.SubscribeAsync<SimpleMessageB>(_ => { }, TestCancellationToken);
+            else
+                await connectionRecovered.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+            await PublishUntilReceivedAsync(publisher, received, "after-loss", _resumeTimeout);
+            Assert.Equal(isReplaced ? 2 : 1, connections.Count);
+
+            // Act
+            reportConnectionLoss.TrySetResult();
+            await connectionLossReported.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+            await DeleteQueueAsync(connectionString, queueName);
+
+            // Assert
+            await PublishUntilReceivedAsync(publisher, received, "after-cancel", TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            reportConnectionLoss.TrySetResult();
+        }
+    }
+
     private InterceptedMessageBus CreateInterceptedBus(string queueName,
-        AcknowledgementStrategy acknowledgementStrategy = AcknowledgementStrategy.FireAndForget)
+        AcknowledgementStrategy acknowledgementStrategy = AcknowledgementStrategy.FireAndForget, string? connectionString = null, string? topic = null,
+        TimeSpan? networkRecoveryInterval = null)
     {
         return new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic($"recovery-topic-{Guid.NewGuid():N}")
+            .ConnectionString(connectionString ?? fixture.MessagingConnectionString!)
+            .Topic(topic ?? $"recovery-topic-{Guid.NewGuid():N}")
             .SubscriptionQueueName(queueName)
             .IsSubscriptionQueueExclusive(false)
             .SubscriptionQueueAutoDelete(false)
             .AcknowledgementStrategy(acknowledgementStrategy)
-            .NetworkRecoveryInterval(TimeSpan.FromSeconds(1))
+            .NetworkRecoveryInterval(networkRecoveryInterval ?? TimeSpan.FromSeconds(1))
             .LoggerFactory(Log)
             .Build());
     }
