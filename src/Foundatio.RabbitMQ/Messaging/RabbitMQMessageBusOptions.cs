@@ -135,6 +135,16 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     public string? DeadLetterRoutingKey { get; set; }
 
     /// <summary>
+    /// When true, a message whose body can't be deserialized for a matching subscriber is rejected without a retry, so that
+    /// the broker dead-letters it. Without a dead letter exchange, set here or by a broker policy, the broker drops it.
+    /// When false, such a message is logged and acknowledged without calling the handler.
+    /// Messages that no subscriber handles are still acknowledged. Has no effect with
+    /// <see cref="AcknowledgementStrategy.FireAndForget"/>, because the broker has already forgotten the message.
+    /// Default: false.
+    /// </summary>
+    public bool DeadLetterUnreadableMessages { get; set; }
+
+    /// <summary>
     /// Dead-letter strategy for quorum queues. Controls whether messages are transferred
     /// to the DLX with at-most-once (default, may lose messages) or at-least-once (guaranteed delivery)
     /// semantics. At-least-once requires Overflow to be set to RejectPublish.
@@ -390,6 +400,17 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
         Target.DeadLetterExchange = exchange;
         Target.DeadLetterRoutingKey = routingKey;
         Target.DeadLetterStrategy = strategy;
+        return this;
+    }
+
+    /// <summary>
+    /// Dead-letters messages whose body can't be deserialized instead of acknowledging them.
+    /// Requires <see cref="AcknowledgementStrategy.Automatic"/> and a dead letter exchange.
+    /// </summary>
+    /// <param name="enabled">Whether to dead-letter unreadable messages. Default: true.</param>
+    public RabbitMQMessageBusOptionsBuilder DeadLetterUnreadableMessages(bool enabled = true)
+    {
+        Target.DeadLetterUnreadableMessages = enabled;
         return this;
     }
 
