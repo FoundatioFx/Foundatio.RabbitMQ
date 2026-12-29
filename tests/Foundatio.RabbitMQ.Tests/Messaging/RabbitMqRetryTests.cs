@@ -2,9 +2,13 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Aspire.Hosting.Testing;
 using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
@@ -210,6 +214,32 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.Equal(2, Volatile.Read(ref attempts));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WithDeadLetterExchange_LogsErrorOnlyWhenItIsMissing(bool exchangeExists)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"{_topic}-dead";
+        var received = NewSignal();
+
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        if (exchangeExists)
+            await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = CreateBus(configure: o => o.DeadLetterExchange(deadLetterExchange));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(exchangeExists ? 0 : 1, Log.LogEntries.Count(e => e.LogLevel is LogLevel.Error && e.Message.Contains(deadLetterExchange)));
+    }
+
     [Fact]
     public async Task SubscribeAsync_WhenClassicMessageConversionFails_RetriesTheMessage()
     {
@@ -240,6 +270,31 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         // Assert
         await received.Task.WaitAsync(_timeout, TestCancellationToken);
         Assert.Equal(3, Volatile.Read(ref conversions));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithoutPermissionOnDeadLetterExchange_LogsWarningAndReceivesMessages()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"{_topic}-dead";
+        var received = NewSignal();
+
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        var arguments = new Dictionary<string, object?> { ["x-dead-letter-exchange"] = deadLetterExchange };
+        await channel.QueueDeclareAsync(_queueName, durable: true, exclusive: false, autoDelete: false, arguments, cancellationToken: TestCancellationToken);
+
+        string connectionString = await CreateRestrictedAccountAsync($"^({_topic}|{_queueName})$");
+        await using var messageBus = CreateBus(configure: o => o.ConnectionString(connectionString).DeadLetterExchange(deadLetterExchange));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => received.TrySetResult(), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), cancellationToken: TestCancellationToken);
+        await received.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Single(Log.LogEntries, e => e.LogLevel is LogLevel.Warning && e.Message.Contains(deadLetterExchange));
     }
 
     [Fact]
@@ -400,6 +455,24 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     private Task<IConnection> ConnectAsync()
     {
         return new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) }.CreateConnectionAsync(TestCancellationToken);
+    }
+
+    private async Task<string> CreateRestrictedAccountAsync(string permission)
+    {
+        string userName = $"restricted-{Guid.NewGuid():N}";
+        var connectionString = new UriBuilder(fixture.MessagingConnectionString!);
+        string credentials = $"{Uri.UnescapeDataString(connectionString.UserName)}:{Uri.UnescapeDataString(connectionString.Password)}";
+
+        using var client = new HttpClient { BaseAddress = fixture.App.GetEndpoint("messaging", "management") };
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(credentials)));
+        using var userResponse = await client.PutAsJsonAsync($"api/users/{userName}", new { password = userName, tags = "" }, TestCancellationToken);
+        userResponse.EnsureSuccessStatusCode();
+        using var permissionsResponse = await client.PutAsJsonAsync($"api/permissions/%2F/{userName}", new { configure = permission, write = permission, read = permission }, TestCancellationToken);
+        permissionsResponse.EnsureSuccessStatusCode();
+
+        connectionString.UserName = userName;
+        connectionString.Password = userName;
+        return connectionString.Uri.AbsoluteUri;
     }
 
     private async Task<BasicGetResult?> TakeRemainingMessageAsync()

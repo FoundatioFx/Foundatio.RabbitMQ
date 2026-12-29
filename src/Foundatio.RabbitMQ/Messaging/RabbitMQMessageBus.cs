@@ -133,6 +133,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         await DeclareExchangeAsync(channel).AnyContext();
         string queueName = await CreateQueueAsync(channel).AnyContext();
+        await CheckDeadLetterExchangeAsync(connection, cancellationToken).AnyContext();
 
         // Set QoS (Quality of Service) settings for the consumer
         if (_options.PrefetchCount > 0 || _options.PrefetchSize > 0)
@@ -882,6 +883,33 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         await channel.QueueBindAsync(queueName, _options.Topic, String.Empty).AnyContext();
 
         return queueName;
+    }
+
+    /// <summary>
+    /// By default the broker silently drops dead-lettered messages while the exchange is missing. This only logs, because the exchange
+    /// may be created later. A failed passive declare closes its channel, so it gets its own.
+    /// </summary>
+    private async Task CheckDeadLetterExchangeAsync(IConnection connection, CancellationToken cancellationToken)
+    {
+        if (String.IsNullOrWhiteSpace(_options.DeadLetterExchange))
+            return;
+
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
+        try
+        {
+            await channel.ExchangeDeclarePassiveAsync(_options.DeadLetterExchange, cancellationToken).AnyContext();
+        }
+        catch (OperationInterruptedException ex) when (ex.ShutdownReason is { ReplyCode: Constants.NotFound })
+        {
+            _logger.LogError("Dead-letter exchange {DeadLetterExchange} does not exist; messages cannot be dead-lettered until it is created",
+                _options.DeadLetterExchange);
+        }
+        catch (OperationInterruptedException ex) when (ex.ShutdownReason is { ReplyCode: Constants.AccessRefused })
+        {
+            // RabbitMQ 4.3+ requires a permission on the exchange for this check, but not for consuming from an existing queue.
+            _logger.LogWarning("Unable to check whether dead-letter exchange {DeadLetterExchange} exists ({ReplyText})",
+                _options.DeadLetterExchange, ex.ShutdownReason.ReplyText);
+        }
     }
 
     private async Task ClosePublisherConnectionAsync()
