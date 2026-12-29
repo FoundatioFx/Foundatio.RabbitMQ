@@ -130,7 +130,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private async Task ConsumeAsync(IConnection connection, CancellationToken cancellationToken)
     {
         var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken).AnyContext();
-        channel.ChannelShutdownAsync += OnSubscriberChannelShutdownAsync;
 
         await DeclareExchangeAsync(channel).AnyContext();
         string queueName = await CreateQueueAsync(channel).AnyContext();
@@ -168,8 +167,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         var consumer = new AsyncEventingBasicConsumer(channel);
         RegisterConsumerEventHandlers(consumer);
 
+        var subscription = new Subscription(this, connection, channel, consumer);
+        subscription.RegisterEventHandlers();
+
         // Deliveries can arrive before BasicConsumeAsync returns, and they need to find their subscription.
-        _subscription = new Subscription(connection, channel, consumer);
+        _subscription = subscription;
         await channel.BasicConsumeAsync(queueName, _options.AcknowledgementStrategy == AcknowledgementStrategy.FireAndForget, consumer, cancellationToken: cancellationToken).AnyContext();
         _logger.LogTrace("The unique channel number for the subscriber is : {ChannelNumber}", channel.ChannelNumber);
     }
@@ -267,19 +269,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
-    private Task OnSubscriberConnectionOnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
-    {
-        if (e.Initiator is not ShutdownInitiator.Application && _subscription is { } subscription)
-        {
-            // The client recovers every lost connection except one the broker closed with access refused.
-            subscription.IsConnectionRecovering = e.ReplyCode is not Constants.AccessRefused;
-            ScheduleResubscribe();
-        }
-
-        _logger.LogInformation(e.Exception, "Subscriber shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
-        return Task.CompletedTask;
-    }
-
     private Task OnSubscriberConnectionOnConnectionUnblockedAsync(object sender, AsyncEventArgs e)
     {
         _logger.LogInformation("Subscriber connection unblocked");
@@ -292,41 +281,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         return Task.CompletedTask;
     }
 
-    private Task OnSubscriberConnectionOnRecoverySucceededAsync(object sender, AsyncEventArgs e)
-    {
-        _logger.LogInformation("Subscriber connection recovery succeeded");
-
-        if (_subscription is { } subscription)
-            subscription.IsConnectionRecovering = false;
-
-        ScheduleResubscribe();
-        return Task.CompletedTask;
-    }
-
     private Task OnConsumerShutdownAsync(object sender, ShutdownEventArgs e)
     {
         _logger.LogInformation(e.Exception, "Consumer shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
-        return Task.CompletedTask;
-    }
-
-    private Task OnConsumerUnregisteredAsync(object sender, ConsumerEventArgs e)
-    {
-        // This is also raised when the channel or connection closes, which the shutdown handlers take care of.
-        if (_subscription is not { Channel.IsOpen: true })
-            return Task.CompletedTask;
-
-        _logger.LogWarning("Consumer was cancelled by the broker ({ConsumerTags}); resubscribing", String.Join(",", e.ConsumerTags));
-        ScheduleResubscribe();
-        return Task.CompletedTask;
-    }
-
-    private Task OnSubscriberChannelShutdownAsync(object sender, ShutdownEventArgs e)
-    {
-        if (e.Initiator is ShutdownInitiator.Application || _subscription is not { Connection.IsOpen: true })
-            return Task.CompletedTask;
-
-        _logger.LogWarning("Subscriber channel was closed by the broker ({ReplyCode} {ReplyText}); resubscribing", e.ReplyCode, e.ReplyText);
-        ScheduleResubscribe();
         return Task.CompletedTask;
     }
 
@@ -993,7 +950,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
         _subscription = null;
         UnregisterConsumerEventHandlers(subscription.Consumer);
-        subscription.Channel.ChannelShutdownAsync -= OnSubscriberChannelShutdownAsync;
+        subscription.UnregisterEventHandlers();
         UnregisterSubscriberConnectionEventHandlers(subscription.Connection);
         return subscription;
     }
@@ -1052,10 +1009,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         connection.CallbackExceptionAsync += OnSubscriberConnectionOnCallbackExceptionAsync;
         connection.ConnectionBlockedAsync += OnSubscriberConnectionOnConnectionBlockedAsync;
         connection.ConnectionRecoveryErrorAsync += OnSubscriberConnectionOnConnectionRecoveryErrorAsync;
-        connection.ConnectionShutdownAsync += OnSubscriberConnectionOnConnectionShutdownAsync;
         connection.ConnectionUnblockedAsync += OnSubscriberConnectionOnConnectionUnblockedAsync;
         connection.RecoveringConsumerAsync += OnSubscriberConnectionOnRecoveringConsumerAsync;
-        connection.RecoverySucceededAsync += OnSubscriberConnectionOnRecoverySucceededAsync;
     }
 
     private void UnregisterSubscriberConnectionEventHandlers(IConnection connection)
@@ -1063,24 +1018,20 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         connection.CallbackExceptionAsync -= OnSubscriberConnectionOnCallbackExceptionAsync;
         connection.ConnectionBlockedAsync -= OnSubscriberConnectionOnConnectionBlockedAsync;
         connection.ConnectionRecoveryErrorAsync -= OnSubscriberConnectionOnConnectionRecoveryErrorAsync;
-        connection.ConnectionShutdownAsync -= OnSubscriberConnectionOnConnectionShutdownAsync;
         connection.ConnectionUnblockedAsync -= OnSubscriberConnectionOnConnectionUnblockedAsync;
         connection.RecoveringConsumerAsync -= OnSubscriberConnectionOnRecoveringConsumerAsync;
-        connection.RecoverySucceededAsync -= OnSubscriberConnectionOnRecoverySucceededAsync;
     }
 
     private void RegisterConsumerEventHandlers(AsyncEventingBasicConsumer consumer)
     {
         consumer.ReceivedAsync += OnMessageAsync;
         consumer.ShutdownAsync += OnConsumerShutdownAsync;
-        consumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
     }
 
     private void UnregisterConsumerEventHandlers(AsyncEventingBasicConsumer consumer)
     {
         consumer.ReceivedAsync -= OnMessageAsync;
         consumer.ShutdownAsync -= OnConsumerShutdownAsync;
-        consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
     }
 
     /// <summary>
@@ -1123,14 +1074,82 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             new ConnectionRecoveryErrorEventArgs(new Exception("Simulated recovery failure")));
     }
 
-    private sealed class Subscription(IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
+    /// <summary>
+    /// Handles the events that end or restore its own consumer. The client can still deliver such an event after the
+    /// subscription was replaced, and it must not change the replacement.
+    /// </summary>
+    private sealed class Subscription(RabbitMQMessageBus messageBus, IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
     {
         private volatile bool _isConnectionRecovering;
 
         public IConnection Connection { get; } = connection;
         public IChannel Channel { get; } = channel;
         public AsyncEventingBasicConsumer Consumer { get; } = consumer;
-        public bool IsConnectionRecovering { get => _isConnectionRecovering; set => _isConnectionRecovering = value; }
+        public bool IsConnectionRecovering => _isConnectionRecovering;
         public bool IsHealthy => Channel.IsOpen && Consumer.IsRunning;
+        private bool IsCurrent => ReferenceEquals(messageBus._subscription, this);
+
+        public void RegisterEventHandlers()
+        {
+            Connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
+            Connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
+            Channel.ChannelShutdownAsync += OnChannelShutdownAsync;
+            Consumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
+        }
+
+        public void UnregisterEventHandlers()
+        {
+            Connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
+            Connection.RecoverySucceededAsync -= OnRecoverySucceededAsync;
+            Channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+            Consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
+        }
+
+        private Task OnConnectionShutdownAsync(object sender, ShutdownEventArgs e)
+        {
+            if (e.Initiator is not ShutdownInitiator.Application)
+            {
+                // The client recovers every lost connection except one the broker closed with access refused.
+                _isConnectionRecovering = e.ReplyCode is not Constants.AccessRefused;
+
+                // This event can also arrive after the recovery it announces, and then nothing else would clear the flag.
+                if (Connection.IsOpen)
+                    _isConnectionRecovering = false;
+
+                messageBus.ScheduleResubscribe();
+            }
+
+            messageBus._logger.LogInformation(e.Exception, "Subscriber shutdown. Reply Code: {ReplyCode} Reason: {ReplyText} Initiator: {Initiator}", e.ReplyCode, e.ReplyText, e.Initiator);
+            return Task.CompletedTask;
+        }
+
+        private Task OnRecoverySucceededAsync(object sender, AsyncEventArgs e)
+        {
+            messageBus._logger.LogInformation("Subscriber connection recovery succeeded");
+            _isConnectionRecovering = false;
+            messageBus.ScheduleResubscribe();
+            return Task.CompletedTask;
+        }
+
+        private Task OnConsumerUnregisteredAsync(object sender, ConsumerEventArgs e)
+        {
+            // This is also raised when the channel or connection closes, which the shutdown handlers take care of.
+            if (!IsCurrent || !Channel.IsOpen)
+                return Task.CompletedTask;
+
+            messageBus._logger.LogWarning("Consumer was cancelled by the broker ({ConsumerTags}); resubscribing", String.Join(",", e.ConsumerTags));
+            messageBus.ScheduleResubscribe();
+            return Task.CompletedTask;
+        }
+
+        private Task OnChannelShutdownAsync(object sender, ShutdownEventArgs e)
+        {
+            if (e.Initiator is ShutdownInitiator.Application || !IsCurrent || !Connection.IsOpen)
+                return Task.CompletedTask;
+
+            messageBus._logger.LogWarning("Subscriber channel was closed by the broker ({ReplyCode} {ReplyText}); resubscribing", e.ReplyCode, e.ReplyText);
+            messageBus.ScheduleResubscribe();
+            return Task.CompletedTask;
+        }
     }
 }
