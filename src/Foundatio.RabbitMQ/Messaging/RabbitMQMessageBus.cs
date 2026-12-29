@@ -1135,12 +1135,19 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private sealed class Subscription(RabbitMQMessageBus messageBus, IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
     {
         private volatile bool _isConnectionRecovering;
+        private volatile bool _hasStarted;
 
         public IConnection Connection { get; } = connection;
         public IChannel Channel { get; } = channel;
         public AsyncEventingBasicConsumer Consumer { get; } = consumer;
         public bool IsConnectionRecovering => _isConnectionRecovering;
-        public bool IsHealthy => Channel.IsOpen && Consumer.IsRunning;
+
+        /// <summary>
+        /// The client marks a new consumer as running only once it has processed the broker's confirmation, which can be after
+        /// the subscription was set up. Until then the consumer is starting and doesn't need to be replaced.
+        /// </summary>
+        public bool IsHealthy => Channel.IsOpen && (!_hasStarted || Consumer.IsRunning);
+
         private bool IsCurrent => ReferenceEquals(messageBus._subscription, this);
 
         public void RegisterEventHandlers()
@@ -1148,6 +1155,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             Connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
             Connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
             Channel.ChannelShutdownAsync += OnChannelShutdownAsync;
+            Consumer.RegisteredAsync += OnConsumerRegisteredAsync;
             Consumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
         }
 
@@ -1156,6 +1164,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             Connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             Connection.RecoverySucceededAsync -= OnRecoverySucceededAsync;
             Channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+            Consumer.RegisteredAsync -= OnConsumerRegisteredAsync;
             Consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
         }
 
@@ -1182,6 +1191,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             messageBus._logger.LogInformation("Subscriber connection recovery succeeded");
             _isConnectionRecovering = false;
             messageBus.ScheduleResubscribe();
+            return Task.CompletedTask;
+        }
+
+        private Task OnConsumerRegisteredAsync(object sender, ConsumerEventArgs e)
+        {
+            _hasStarted = true;
             return Task.CompletedTask;
         }
 
