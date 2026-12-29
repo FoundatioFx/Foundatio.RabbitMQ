@@ -947,6 +947,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             _logger.LogError("Dead-letter exchange {DeadLetterExchange} does not exist; messages cannot be dead-lettered until it is created",
                 _options.DeadLetterExchange);
         }
+        catch (OperationInterruptedException ex) when (ex.ShutdownReason is { ReplyCode: Constants.AccessRefused })
+        {
+            // RabbitMQ 4.3+ requires a permission on the exchange for this check, but not for consuming from an existing queue.
+            _logger.LogWarning("Unable to check whether dead-letter exchange {DeadLetterExchange} exists ({ReplyText})",
+                _options.DeadLetterExchange, ex.ShutdownReason.ReplyText);
+        }
     }
 
     private async Task ClosePublisherConnectionAsync()
