@@ -203,6 +203,42 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Fact]
+    public async Task SubscribeAsync_WhileBusIsAboutToStopConsuming_KeepsExclusiveQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var received = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? subscribing = null;
+        using var leaving = new CancellationTokenSource();
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic($"recovery-topic-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .LoggerFactory(Log));
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, leaving.Token);
+
+        // The bus logs this after it found no subscribers and before it stops consuming.
+        Log.DefaultLogLevel = LogLevel.Trace;
+        var writeLogEntry = Log.Options.WriteLogEntryFunc;
+        Log.Options.WriteLogEntryFunc = entry =>
+        {
+            writeLogEntry?.Invoke(entry);
+            if (subscribing is null && entry.Message.StartsWith("No subscribers", StringComparison.Ordinal))
+                subscribing = messageBus.SubscribeAsync<SimpleMessageA>(m => received.TrySetResult(m.Data), TestCancellationToken);
+        };
+
+        // Act
+        await leaving.CancelAsync();
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "kept" }, cancellationToken: TestCancellationToken);
+
+        // Assert
+        Assert.Equal("kept", await received.Task.WaitAsync(_resumeTimeout, TestCancellationToken));
+        Assert.NotNull(subscribing);
+        await subscribing.WaitAsync(_resumeTimeout, TestCancellationToken);
+    }
+
+    [Fact]
     public async Task SubscribeAsync_WhenDurableQueueHomeNodeRestarts_ResumesConsuming()
     {
         // Arrange
