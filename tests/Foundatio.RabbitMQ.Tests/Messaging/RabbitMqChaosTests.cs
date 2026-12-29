@@ -7,6 +7,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
+using RabbitMQ.Client;
 using Xunit;
 
 namespace Foundatio.RabbitMQ.Tests.Messaging;
@@ -179,6 +180,107 @@ public class RabbitMqChaosTests(AspireFixture fixture, ITestOutputHelper output)
         }
 
         Assert.True(published, "Should be able to publish after node restart recovery");
+    }
+
+    [Fact]
+    public async Task PublishAsync_BeforeConnectionLossIsReported_WaitsForRecovery()
+    {
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+
+        // Arrange: hold back the shutdown event, because the client closes the connection before it raises the event.
+        var connectionLost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reportConnectionLoss = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(Chaos.GetConnectionString("chaos-1"))
+            .Topic("chaos-connection-loss-test-" + Guid.NewGuid().ToString("N")[..8])
+            .PublishRecoveryTimeout(TimeSpan.FromSeconds(30))
+            .LoggerFactory(Log)
+            .Build());
+        messageBus.OnConnected = connection => connection.ConnectionShutdownAsync += (_, e) =>
+        {
+            if (e.Initiator is ShutdownInitiator.Application)
+                return Task.CompletedTask;
+
+            connectionLost.TrySetResult();
+            return reportConnectionLoss.Task;
+        };
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+
+        try
+        {
+            await Chaos.CloseAllConnectionsAsync("chaos-1", TestCancellationToken);
+            await connectionLost.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+            // Act
+            var publishTask = messageBus.PublishAsync(new SimpleMessageA { Data = "after loss" }, cancellationToken: TestCancellationToken);
+            await Task.Delay(200, TestCancellationToken);
+            bool completedBeforeReport = publishTask.IsCompleted;
+            reportConnectionLoss.TrySetResult();
+
+            // Assert
+            await publishTask;
+            Assert.False(completedBeforeReport);
+        }
+        finally
+        {
+            reportConnectionLoss.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task PublishAsync_WhenConnectionStaysClosed_FailsAfterRecoveryTimeoutAndRecoversLater()
+    {
+        Assert.SkipWhen(!fixture.ChaosClusterAvailable, "Chaos cluster not available");
+
+        // Arrange: the client waits much longer than the publishes do before it reconnects.
+        var connectionRecovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(Chaos.GetConnectionString("chaos-1"))
+            .Topic("chaos-recovery-timeout-test-" + Guid.NewGuid().ToString("N")[..8])
+            .PublisherConfirmsEnabled()
+            .PublishRecoveryTimeout(TimeSpan.FromSeconds(1))
+            .NetworkRecoveryInterval(TimeSpan.FromSeconds(15))
+            .LoggerFactory(Log)
+            .Build());
+        messageBus.OnConnected = connection => connection.RecoverySucceededAsync += (_, _) =>
+        {
+            connectionRecovered.TrySetResult();
+            return Task.CompletedTask;
+        };
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "warmup" }, cancellationToken: TestCancellationToken);
+
+        try
+        {
+            // The alarm keeps the first publish waiting for its confirm, so the second one waits for the publisher lock.
+            await Chaos.FillDiskAsync("chaos-1", TestCancellationToken);
+            await Chaos.WaitForAlarmActiveAsync("chaos-1", TimeSpan.FromSeconds(15), TestCancellationToken);
+            var unconfirmedPublish = messageBus.PublishAsync(new SimpleMessageA { Data = "unconfirmed" }, cancellationToken: TestCancellationToken);
+            await Task.Delay(200, TestCancellationToken);
+            var queuedPublish = messageBus.PublishAsync(new SimpleMessageA { Data = "queued" }, cancellationToken: TestCancellationToken);
+            await Task.Delay(200, TestCancellationToken);
+            Assert.False(unconfirmedPublish.IsCompleted);
+            Assert.False(queuedPublish.IsCompleted);
+
+            // Act
+            await Chaos.CloseAllConnectionsAsync("chaos-1", TestCancellationToken);
+            var exception = await Assert.ThrowsAsync<MessageBusException>(() =>
+                queuedPublish.WaitAsync(TimeSpan.FromSeconds(8), TestCancellationToken));
+            await Assert.ThrowsAnyAsync<Exception>(() =>
+                unconfirmedPublish.WaitAsync(TimeSpan.FromSeconds(8), TestCancellationToken));
+
+            // Assert
+            Assert.Contains("connection recovery did not complete within", exception.Message);
+            Assert.False(connectionRecovered.Task.IsCompleted);
+        }
+        finally
+        {
+            await Chaos.ClearDiskAsync("chaos-1", CancellationToken.None);
+        }
+
+        await Chaos.WaitForAlarmClearedAsync("chaos-1", TimeSpan.FromSeconds(15), TestCancellationToken);
+        await connectionRecovered.Task.WaitAsync(TimeSpan.FromSeconds(45), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "after recovery" }, cancellationToken: TestCancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
     }
 
     [Fact]
