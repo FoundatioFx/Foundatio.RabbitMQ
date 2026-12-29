@@ -180,7 +180,8 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
 
         // Assert
-        Assert.Equal(hasTypedHandler ? ["readable"] : ["unreadable", "readable"], received);
+        string?[] expected = hasTypedHandler ? ["readable"] : ["unreadable", "readable"];
+        Assert.Equal(expected, received);
     }
 
     [Fact]
