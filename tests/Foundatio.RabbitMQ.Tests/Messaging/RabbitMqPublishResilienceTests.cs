@@ -151,6 +151,38 @@ public class RabbitMqPublishResilienceTests(AspireFixture fixture, ITestOutputHe
     }
 
     [Fact]
+    public async Task DisposeAsync_WhileFirstPublishIsConnecting_LeavesNoConnectionOpen()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowConnecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<bool> isConnectionOpen = () => false;
+        await using var messageBus = new InterceptedMessageBus(new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(ConnectionString)
+            .Topic($"dispose-while-connecting-{Guid.NewGuid():N}")
+            .LoggerFactory(Log)
+            .Build());
+        messageBus.OnConnecting = _ =>
+        {
+            connecting.TrySetResult();
+            return allowConnecting.Task;
+        };
+        messageBus.OnConnected = connection => isConnectionOpen = () => connection.IsOpen;
+        var publish = messageBus.PublishAsync(new SimpleMessageA { Data = "never sent" }, cancellationToken: TestCancellationToken);
+        await connecting.Task.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Act
+        var dispose = messageBus.DisposeAsync().AsTask();
+        allowConnecting.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        // Assert
+        await Assert.ThrowsAnyAsync<Exception>(() => publish);
+        Assert.False(isConnectionOpen());
+    }
+
+    [Fact]
     public async Task PublishAsync_RecoveryErrorDoesNotOpenGate_WaitsUntilTimeout()
     {
         Assert.SkipWhen(string.IsNullOrEmpty(ConnectionString), "RabbitMQ infrastructure not available");

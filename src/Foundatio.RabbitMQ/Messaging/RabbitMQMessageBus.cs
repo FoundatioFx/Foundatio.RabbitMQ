@@ -80,7 +80,9 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     protected override async Task RemoveTopicSubscriptionAsync()
     {
-        await CloseSubscriptionAsync().AnyContext();
+        // Don't wait for a subscription that is still connecting. CleanupAsync runs after that has been canceled.
+        if (_subscription is not null)
+            await CloseSubscriptionAsync().AnyContext();
     }
 
     protected override async Task CleanupAsync()
@@ -565,7 +567,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             // Create the client connection, channel, declares the exchange, queue and binds
             // the exchange with the publisher queue. It requires the name of our exchange, exchange type, durability and auto-delete.
             // For now, we are using same autoDelete for both exchange and queue (it will survive a server restart)
-            _publisherConnection = await CreateConnectionAsync().AnyContext();
+            _publisherConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
             DetectServerVersion(_publisherConnection);
             RegisterPublisherConnectionEventHandlers();
 
@@ -593,7 +595,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
                 UnregisterPublisherConnectionEventHandlers();
                 await _publisherConnection.DisposeAsync().AnyContext();
 
-                _publisherConnection = await CreateConnectionAsync().AnyContext();
+                _publisherConnection = await CreateConnectionAsync(cancellationToken).AnyContext();
                 DetectServerVersion(_publisherConnection);
                 RegisterPublisherConnectionEventHandlers();
 
@@ -930,9 +932,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task ClosePublisherConnectionAsync()
     {
-        if (_publisherConnection is null)
-            return;
-
         using (await _lock.LockAsync().AnyContext())
         {
             _logger.LogTrace("ClosePublisherConnectionAsync");
@@ -954,9 +953,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task CloseSubscriptionAsync()
     {
-        if (_subscription is null)
-            return;
-
         using (await _subscriberLock.LockAsync().AnyContext())
         {
             _logger.LogTrace("CloseSubscriptionAsync");
