@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Foundatio.Messaging;
@@ -166,6 +167,49 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.NotEqual("poisoned", (await TakeRemainingMessageAsync())?.BasicProperties.MessageId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WhenRetriesAreExhausted_DeadLettersTheMessage(bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string deadLetterExchange = $"{_topic}-dead";
+        string deadLetterQueue = $"{_queueName}-dead";
+        int attempts = 0;
+
+        await using var connection = await ConnectAsync();
+        await using var channel = await connection.CreateChannelAsync(cancellationToken: TestCancellationToken);
+        await channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Fanout, autoDelete: true, cancellationToken: TestCancellationToken);
+        await channel.QueueDeclareAsync(deadLetterQueue, cancellationToken: TestCancellationToken);
+        await channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, String.Empty, cancellationToken: TestCancellationToken);
+
+        await using var messageBus = CreateBus(configure: o =>
+        {
+            o.DeadLetterExchange(deadLetterExchange);
+            if (useQuorumQueue)
+                o.UseQuorumQueues();
+
+            // Set directly, so that the broker's own limit on the quorum queue stays higher and can't dead-letter the message first.
+            o.Target.DeliveryLimit = 1;
+        });
+        await messageBus.SubscribeAsync<SimpleMessageA>(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "exhausted" }, TestCancellationToken);
+        BasicGetResult? deadLettered = null;
+        await WaitUntilAsync(async () => (deadLettered = await channel.BasicGetAsync(deadLetterQueue, autoAck: true, TestCancellationToken)) is not null);
+
+        // Assert
+        Assert.Equal("exhausted", deadLettered!.BasicProperties.MessageId);
+        Assert.Equal("rejected", Encoding.UTF8.GetString((byte[])deadLettered.BasicProperties.Headers!["x-first-death-reason"]!));
+        Assert.Equal(2, Volatile.Read(ref attempts));
+    }
+
     [Fact]
     public async Task SubscribeAsync_WhenClassicMessageConversionFails_RetriesTheMessage()
     {
@@ -325,25 +369,32 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private async Task WaitUntilAsync(Func<bool> condition)
+    private Task WaitUntilAsync(Func<bool> condition) => WaitUntilAsync(() => Task.FromResult(condition()));
+
+    private async Task WaitUntilAsync(Func<Task<bool>> condition)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         timeout.CancelAfter(_timeout);
-        while (!condition())
+        while (!await condition())
             await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
     }
 
-    private RabbitMQMessageBus CreateBus(string? queueName = null)
+    private RabbitMQMessageBus CreateBus(string? queueName = null, Action<RabbitMQMessageBusOptionsBuilder>? configure = null)
     {
-        return new RabbitMQMessageBus(o => o
-            .ConnectionString(fixture.MessagingConnectionString!)
-            .Topic(_topic)
-            .SubscriptionQueueName(queueName ?? _queueName)
-            .IsSubscriptionQueueExclusive(false)
-            .SubscriptionQueueAutoDelete(false)
-            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
-            .PublishRecoveryTimeout(TimeSpan.Zero)
-            .LoggerFactory(Log));
+        return new RabbitMQMessageBus(o =>
+        {
+            o.ConnectionString(fixture.MessagingConnectionString!)
+                .Topic(_topic)
+                .SubscriptionQueueName(queueName ?? _queueName)
+                .IsSubscriptionQueueExclusive(false)
+                .SubscriptionQueueAutoDelete(false)
+                .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+                .PublishRecoveryTimeout(TimeSpan.Zero)
+                .LoggerFactory(Log);
+            configure?.Invoke(o);
+
+            return o;
+        });
     }
 
     private Task<IConnection> ConnectAsync()
