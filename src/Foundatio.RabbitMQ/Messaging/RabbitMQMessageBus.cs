@@ -28,6 +28,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncLock _subscriberLock = new();
+    private readonly System.Threading.Lock _registrationLock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
     private readonly ConnectionFactory _factory;
     private readonly List<AmqpTcpEndpoint> _endpoints;
@@ -91,6 +92,36 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         await CloseSubscriptionAsync().AnyContext();
 
         _publisherReady.Set();
+    }
+
+    /// <summary>
+    /// Removes the subscriber again when the subscription can't be set up. The caller gets the exception and may try again,
+    /// and the handler of the failed attempt would then receive every message as well.
+    /// </summary>
+    protected override async Task SubscribeImplAsync<T>(Func<T, CancellationToken, Task> handler, CancellationToken cancellationToken)
+    {
+        Task registration;
+        string? subscriberId;
+        lock (_registrationLock)
+        {
+            // The base class doesn't return the subscriber it adds.
+            var existingIds = _subscribers.Keys.ToHashSet();
+            registration = base.SubscribeImplAsync(handler, cancellationToken);
+            subscriberId = _subscribers.Keys.FirstOrDefault(id => !existingIds.Contains(id));
+        }
+
+        try
+        {
+            await registration.AnyContext();
+            await EnsureTopicSubscriptionAsync(DisposedCancellationToken).AnyContext();
+        }
+        catch
+        {
+            if (subscriberId is not null)
+                _subscribers.TryRemove(subscriberId, out _);
+
+            throw;
+        }
     }
 
     protected override async Task EnsureTopicSubscriptionAsync(CancellationToken cancellationToken)
@@ -1104,12 +1135,19 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private sealed class Subscription(RabbitMQMessageBus messageBus, IConnection connection, IChannel channel, AsyncEventingBasicConsumer consumer)
     {
         private volatile bool _isConnectionRecovering;
+        private volatile bool _hasStarted;
 
         public IConnection Connection { get; } = connection;
         public IChannel Channel { get; } = channel;
         public AsyncEventingBasicConsumer Consumer { get; } = consumer;
         public bool IsConnectionRecovering => _isConnectionRecovering;
-        public bool IsHealthy => Channel.IsOpen && Consumer.IsRunning;
+
+        /// <summary>
+        /// The client marks a new consumer as running only once it has processed the broker's confirmation, which can be after
+        /// the subscription was set up. Until then the consumer is starting and doesn't need to be replaced.
+        /// </summary>
+        public bool IsHealthy => Channel.IsOpen && (!_hasStarted || Consumer.IsRunning);
+
         private bool IsCurrent => ReferenceEquals(messageBus._subscription, this);
 
         public void RegisterEventHandlers()
@@ -1117,6 +1155,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             Connection.ConnectionShutdownAsync += OnConnectionShutdownAsync;
             Connection.RecoverySucceededAsync += OnRecoverySucceededAsync;
             Channel.ChannelShutdownAsync += OnChannelShutdownAsync;
+            Consumer.RegisteredAsync += OnConsumerRegisteredAsync;
             Consumer.UnregisteredAsync += OnConsumerUnregisteredAsync;
         }
 
@@ -1125,6 +1164,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             Connection.ConnectionShutdownAsync -= OnConnectionShutdownAsync;
             Connection.RecoverySucceededAsync -= OnRecoverySucceededAsync;
             Channel.ChannelShutdownAsync -= OnChannelShutdownAsync;
+            Consumer.RegisteredAsync -= OnConsumerRegisteredAsync;
             Consumer.UnregisteredAsync -= OnConsumerUnregisteredAsync;
         }
 
@@ -1151,6 +1191,12 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             messageBus._logger.LogInformation("Subscriber connection recovery succeeded");
             _isConnectionRecovering = false;
             messageBus.ScheduleResubscribe();
+            return Task.CompletedTask;
+        }
+
+        private Task OnConsumerRegisteredAsync(object sender, ConsumerEventArgs e)
+        {
+            _hasStarted = true;
             return Task.CompletedTask;
         }
 

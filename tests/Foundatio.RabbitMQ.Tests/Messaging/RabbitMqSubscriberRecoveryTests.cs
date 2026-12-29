@@ -243,6 +243,81 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
     }
 
     [Theory]
+    [InlineData(1)] // The publisher connection, which declares the topic
+    [InlineData(2)] // The subscriber connection
+    public async Task SubscribeAsync_AfterFailedAttempt_CallsOnlyTheNewHandler(int failingConnection)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int failedHandlerCalls = 0;
+        var lastReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = CreateInterceptedBus($"recovery-failed-{Guid.NewGuid():N}");
+        messageBus.OnConnecting = attempt => attempt == failingConnection
+            ? Task.FromException(new InvalidOperationException("Simulated connection failure"))
+            : Task.CompletedTask;
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            messageBus.SubscribeAsync<SimpleMessageA>(_ => Interlocked.Increment(ref failedHandlerCalls), TestCancellationToken));
+
+        // Act
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (String.Equals(m.Data, "last"))
+                lastReceived.TrySetResult();
+        }, TestCancellationToken);
+
+        // Messages are handled one at a time, so every handler is done with the first one when the last one arrives.
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "first" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "last" }, cancellationToken: TestCancellationToken);
+        await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(0, Volatile.Read(ref failedHandlerCalls));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenOverlappingAttemptFails_KeepsTheOtherHandler()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int failedHandlerCalls = 0;
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failConnection = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lastReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = CreateInterceptedBus($"recovery-overlapping-{Guid.NewGuid():N}");
+        messageBus.OnConnecting = async attempt =>
+        {
+            if (attempt is not 1)
+                return;
+
+            connecting.TrySetResult();
+            await failConnection.Task;
+            throw new InvalidOperationException("Simulated connection failure");
+        };
+
+        // Act
+        var failing = messageBus.SubscribeAsync<SimpleMessageA>(_ => Interlocked.Increment(ref failedHandlerCalls), TestCancellationToken);
+        await connecting.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+        var succeeding = messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (String.Equals(m.Data, "last"))
+                lastReceived.TrySetResult();
+        }, TestCancellationToken);
+        failConnection.TrySetResult();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failing);
+        await succeeding;
+
+        // Messages are handled one at a time, so every handler is done with the first one when the last one arrives.
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "first" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "last" }, cancellationToken: TestCancellationToken);
+        await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(0, Volatile.Read(ref failedHandlerCalls));
+    }
+
+    [Theory]
     [InlineData(true)] // The message bus replaced the subscription
     [InlineData(false)] // The client recovered the connection
     public async Task SubscribeAsync_WhenConnectionLossIsReportedLate_ResumesAfterNextCancellation(bool isReplaced)
