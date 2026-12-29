@@ -141,6 +141,48 @@ public class RabbitMqSubscriberRecoveryTests(AspireFixture fixture, ITestOutputH
         Assert.Equal(deadLetterUnreadableMessages ? "unreadable" : null, deadLettered?.BasicProperties.MessageId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WithDeadLetterUnreadableMessages_PassesUnreadableMessageToRawHandlerOnlyWithoutTypedHandler(bool hasTypedHandler)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        string topic = $"unreadable-topic-{Guid.NewGuid():N}";
+        var received = new ConcurrentQueue<string?>();
+        var lastReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var messageBus = new RabbitMQMessageBus(o => o
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic(topic)
+            .SubscriptionQueueName($"unreadable-queue-{Guid.NewGuid():N}")
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .DeadLetterUnreadableMessages()
+            .LoggerFactory(Log));
+        await messageBus.SubscribeAsync<IMessage>(m =>
+        {
+            received.Enqueue(m.UniqueId);
+            if (String.Equals(m.UniqueId, "readable"))
+                lastReceived.TrySetResult();
+        }, TestCancellationToken);
+        if (hasTypedHandler)
+            await messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, TestCancellationToken);
+
+        var factory = new ConnectionFactory { Uri = new Uri(fixture.MessagingConnectionString!) };
+        await using var connection = await factory.CreateConnectionAsync(TestCancellationToken);
+        await using var channel = await connection.CreateChannelAsync(
+            new CreateChannelOptions(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), TestCancellationToken);
+
+        // Act
+        var properties = new BasicProperties { MessageId = "unreadable", Type = typeof(SimpleMessageA).AssemblyQualifiedName };
+        await channel.BasicPublishAsync(topic, String.Empty, mandatory: true, properties, Encoding.UTF8.GetBytes("{ not json"), TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "readable" }, new MessageOptions { UniqueId = "readable" }, TestCancellationToken);
+        await lastReceived.Task.WaitAsync(_resumeTimeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(hasTypedHandler ? ["readable"] : ["unreadable", "readable"], received);
+    }
+
     [Fact]
     public async Task SubscribeAsync_WithDeadLetterUnreadableMessagesWhenConversionThrows_RetriesMessage()
     {
