@@ -114,7 +114,7 @@ What to expect:
 With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retried up to `DeliveryLimit` times (default 2):
 
 - **Quorum queues:** the broker redelivers the message, possibly to another instance that shares the queue.
-- **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other subscribers of the topic never see the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
+- **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other queues on the topic never get the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
 
 Every handler on the message bus that matches the message runs again, including those that succeeded. The `x-delivery-count` property holds the number of the retry and is absent on the first attempt.
 
