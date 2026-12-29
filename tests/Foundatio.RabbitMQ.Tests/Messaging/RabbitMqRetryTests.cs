@@ -8,6 +8,7 @@ using Foundatio.Messaging;
 using Foundatio.Tests.Messaging;
 using Foundatio.Xunit;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using RabbitMQ.Client;
 using Xunit;
 
@@ -164,6 +165,75 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
         Assert.Equal(expectedAttempts, Volatile.Read(ref attempts));
         await messageBus.DisposeAsync();
         Assert.NotEqual("poisoned", (await TakeRemainingMessageAsync())?.BasicProperties.MessageId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeAsync_WithUnlimitedDeliveries_PausesBetweenAttemptsWithoutBlockingOtherMessages(bool useQuorumQueue)
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var timeProvider = new FakeTimeProvider();
+        int attempts = 0;
+        using var healthyMessageHandled = new SemaphoreSlim(0);
+        var retried = NewSignal();
+
+        await using var messageBus = CreateUnlimitedBus(timeProvider, useQuorumQueue);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (String.Equals(m.Data, "healthy"))
+            {
+                healthyMessageHandled.Release();
+                return;
+            }
+
+            if (Interlocked.Increment(ref attempts) is 2)
+                retried.TrySetResult();
+
+            throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "poisoned" }, cancellationToken: TestCancellationToken);
+
+        // Without the pause, the poisoned message is back in the queue before the second healthy message is published.
+        for (int i = 0; i < 2; i++)
+        {
+            await messageBus.PublishAsync(new SimpleMessageA { Data = "healthy" }, cancellationToken: TestCancellationToken);
+            Assert.True(await healthyMessageHandled.WaitAsync(_timeout, TestCancellationToken));
+        }
+
+        // Assert
+        Assert.Equal(1, Volatile.Read(ref attempts));
+        timeProvider.Advance(TimeSpan.FromSeconds(1));
+        await retried.Task.WaitAsync(_timeout, TestCancellationToken);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_DuringPauseBetweenUnlimitedDeliveries_LeavesTheMessageInTheQueue()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        var sentinelReceived = NewSignal();
+
+        await using var messageBus = CreateUnlimitedBus(new FakeTimeProvider());
+        await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(m =>
+        {
+            if (!String.Equals(m.UniqueId, "sentinel"))
+                throw new InvalidOperationException("Simulated handler failure");
+
+            sentinelReceived.TrySetResult();
+        }, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "original" }, TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA(), new MessageOptions { UniqueId = "sentinel" }, TestCancellationToken);
+        await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Act
+        await messageBus.DisposeAsync().AsTask().WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal("original", (await TakeRemainingMessageAsync())?.BasicProperties.MessageId);
     }
 
     [Fact]
@@ -344,6 +414,26 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
             .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
             .PublishRecoveryTimeout(TimeSpan.Zero)
             .LoggerFactory(Log));
+    }
+
+    private RabbitMQMessageBus CreateUnlimitedBus(TimeProvider timeProvider, bool useQuorumQueue = false)
+    {
+        var builder = new RabbitMQMessageBusOptionsBuilder()
+            .ConnectionString(fixture.MessagingConnectionString!)
+            .Topic(_topic)
+            .SubscriptionQueueName(_queueName)
+            .IsSubscriptionQueueExclusive(false)
+            .SubscriptionQueueAutoDelete(false)
+            .AcknowledgementStrategy(AcknowledgementStrategy.Automatic)
+            .TimeProvider(timeProvider)
+            .LoggerFactory(Log);
+        if (useQuorumQueue)
+            builder.UseQuorumQueues().DeliveryLimit(-1);
+
+        // The builder method also declares the queue with x-delivery-limit, which classic queues don't accept.
+        var options = builder.Build();
+        options.DeliveryLimit = -1;
+        return new RabbitMQMessageBus(options);
     }
 
     private Task<IConnection> ConnectAsync()

@@ -79,7 +79,10 @@ public class RabbitMQMessageBusOptions : SharedMessageBusOptions
     /// the message bus that received the message passes it to its subscribers again, with the number of the retry in the
     /// x-delivery-count property. On quorum queues the broker redelivers it.
     ///
-    /// Setting this to -1 means there is no limit on the number of deliveries.
+    /// Setting this to -1 means there is no limit on the number of deliveries. A failed message is then returned to the
+    /// queue after one second and counts toward <see cref="PrefetchCount"/> meanwhile, so that many failing messages
+    /// hold up all others. For growing pauses on quorum queues (RabbitMQ 4.3+), see
+    /// <see cref="RabbitMQMessageBusOptionsBuilder.UseDelayedRetries"/>.
     /// </summary>
     public long DeliveryLimit { get; set; } = 2;
 

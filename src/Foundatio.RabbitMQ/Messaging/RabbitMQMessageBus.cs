@@ -24,6 +24,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private static readonly Version _globalQosRemovedVersion = new(4, 3);
 
     private static readonly TimeSpan _maxResubscribeDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan _unlimitedRetryDelay = TimeSpan.FromSeconds(1);
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncLock _subscriberLock = new();
@@ -393,12 +394,11 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
 
     private async Task HandleDeliveryLimitsAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
     {
-        // Rule 1: If the limit is negative, reject regardless of queue type
+        // Rule 1: If the limit is negative, retry without end regardless of queue type. The pause runs in the background
+        // so that other messages are still handled, as long as fewer than PrefetchCount messages are waiting.
         if (_options.DeliveryLimit < 0)
         {
-            _logger.LogDebug("Message ({MessageId}) rejected due to negative delivery limit ({DeliveryLimit})",
-                envelope.BasicProperties.MessageId, _options.DeliveryLimit);
-            await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+            _ = ReturnToQueueAfterDelayAsync(envelope, subscriberChannel);
             return;
         }
 
@@ -444,6 +444,27 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             "Quorum queue message ({MessageId}) under delivery limit: Rejecting for broker-managed redelivery",
             envelope.BasicProperties.MessageId);
         await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+    }
+
+    /// <summary>
+    /// The broker redelivers a returned message at once, so without a pause a message that keeps failing would spin.
+    /// </summary>
+    private async Task ReturnToQueueAfterDelayAsync(BasicDeliverEventArgs envelope, IChannel subscriberChannel)
+    {
+        try
+        {
+            _logger.LogDebug("Returning message ({MessageId}) to the queue in {Delay:g} because deliveries are unlimited",
+                envelope.BasicProperties.MessageId, _unlimitedRetryDelay);
+            await Task.Delay(_unlimitedRetryDelay, _timeProvider, envelope.CancellationToken).AnyContext();
+
+            if (CanSettle(subscriberChannel, envelope))
+                await subscriberChannel.BasicRejectAsync(envelope.DeliveryTag, true).AnyContext();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Subscription closed before message ({MessageId}) was returned to the queue; the broker will redeliver it: {Message}",
+                envelope.BasicProperties.MessageId, ex.Message);
+        }
     }
 
     /// <summary>

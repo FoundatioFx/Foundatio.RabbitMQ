@@ -116,6 +116,10 @@ With `AcknowledgementStrategy.Automatic`, a message whose handler throws is retr
 - **Quorum queues:** the broker redelivers the message, possibly to another instance that shares the queue.
 - **Classic queues:** the message bus that received the message handles it again right away, before its next message. Other queues on the topic never get the retry. The message stays unacknowledged meanwhile, so all attempts together must finish within the acknowledgement timeout. The count starts again if the broker redelivers the message, for example after a crash.
 
+With a negative `DeliveryLimit`, a failing message is retried without end. It goes back to the queue one second after each failure, on both queue types. The pause is fixed and does not grow.
+
+A waiting message counts toward `PrefetchCount` (0 means no limit). Once that many messages keep failing, no other message is handled, so prefer a finite `DeliveryLimit` with a dead-letter exchange unless every message must be retried until it succeeds. For pauses that grow and don't count toward the prefetch, use `UseDelayedRetries()` on quorum queues (RabbitMQ 4.3+).
+
 Every handler on the message bus that matches the message runs again, including those that succeeded. The `x-delivery-count` property holds the number of the retry and is absent on the first attempt.
 
 ### OpenTelemetry
