@@ -297,6 +297,12 @@ public class RabbitMQMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<R
         return this;
     }
 
+    /// <summary>
+    /// Sets how often a failed message is retried. Quorum queues also get this value as their x-delivery-limit argument.
+    /// If quorum is the virtual host's default queue type, call <see cref="UseQuorumQueues"/> so that the message bus treats the queue as one.
+    /// </summary>
+    /// <param name="deliveryLimit">The maximum number of retries, or -1 for no limit.</param>
+    /// <returns>The builder instance for method chaining.</returns>
     public RabbitMQMessageBusOptionsBuilder DeliveryLimit(long deliveryLimit)
     {
         Target.DeliveryLimit = deliveryLimit;
