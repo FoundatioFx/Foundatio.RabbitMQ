@@ -64,6 +64,38 @@ public class RabbitMqRetryTests(AspireFixture fixture, ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task SubscribeAsync_WhenOneClassicHandlerOnTheBusFails_RetriesEveryHandlerOnThatBus()
+    {
+        // Arrange
+        Assert.SkipWhen(String.IsNullOrEmpty(fixture.MessagingConnectionString), "RabbitMQ infrastructure not available");
+        int attempts = 0;
+        var healthyDeliveries = new ConcurrentQueue<string>();
+        var sentinelReceived = NewSignal();
+
+        await using var messageBus = CreateBus();
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            if (String.Equals(m.Data, "retry-me") && Interlocked.Increment(ref attempts) is 1)
+                throw new InvalidOperationException("Simulated handler failure");
+        }, TestCancellationToken);
+        await messageBus.SubscribeAsync<SimpleMessageA>(m =>
+        {
+            healthyDeliveries.Enqueue(m.Data!);
+            if (String.Equals(m.Data, "sentinel"))
+                sentinelReceived.TrySetResult();
+        }, TestCancellationToken);
+
+        // Act
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "retry-me" }, cancellationToken: TestCancellationToken);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "sentinel" }, cancellationToken: TestCancellationToken);
+        await sentinelReceived.Task.WaitAsync(_timeout, TestCancellationToken);
+
+        // Assert
+        Assert.Equal(2, Volatile.Read(ref attempts));
+        Assert.Equal(["retry-me", "retry-me", "sentinel"], healthyDeliveries);
+    }
+
+    [Fact]
     public async Task SubscribeAsync_WhenClassicHandlerFailsOnce_RetriesTheSameMessage()
     {
         // Arrange
