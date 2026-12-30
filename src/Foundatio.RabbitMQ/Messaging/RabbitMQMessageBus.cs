@@ -23,6 +23,7 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
     private const string PriorityPropertyKey = "Priority";
     private static readonly Version _delayedExchangePluginIncompatibleVersion = new(4, 3);
     private static readonly Version _globalQosRemovedVersion = new(4, 3);
+    private static readonly Version _quorumQueueStrictPriorityVersion = new(4, 3);
 
     private readonly AsyncLock _lock = new();
     private readonly AsyncManualResetEvent _publisherReady = new(true);
@@ -817,8 +818,13 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         if (_options.SingleActiveConsumer)
             arguments["x-single-active-consumer"] = true;
 
-        if (_options.MaxPriority.HasValue)
+        // Classic queues only: priorities need no argument on quorum queues, and the broker refuses to declare one with it.
+        if (_options.MaxPriority.HasValue && !_isQuorumQueue)
             arguments["x-max-priority"] = (int)_options.MaxPriority.Value;
+
+        if (_options.MaxPriority.HasValue && _isQuorumQueue && _serverVersion is not null && _serverVersion < _quorumQueueStrictPriorityVersion)
+            _logger.LogWarning("RabbitMQ {ServerVersion} supports {PriorityLevels} message priority levels on quorum queues, so the configured maximum of {MaxPriority} does not apply. RabbitMQ 4.3+ supports 32 strict levels",
+                _serverVersion, _serverVersion.Major >= 4 ? 2 : 0, _options.MaxPriority);
 
         if (_options.DelayedRetryType.HasValue)
         {
