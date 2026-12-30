@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/Benchmarks/">
+    <Project Path="benchmarks/Foundatio.RabbitMQ.Benchmarks/Foundatio.RabbitMQ.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/Samples/">
     <Project Path="samples/Foundatio.RabbitMQ.Publish/Foundatio.RabbitMQ.Publish.csproj" />
     <Project Path="samples/Foundatio.RabbitMQ.Subscribe/Foundatio.RabbitMQ.Subscribe.csproj" />
