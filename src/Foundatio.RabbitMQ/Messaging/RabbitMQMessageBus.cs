@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -358,9 +357,6 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
             [XOriginalMessageIdHeader] = originalMessageId
         };
 
-        if (!String.IsNullOrEmpty(Activity.Current?.TraceStateString))
-            headers["TraceState"] = Activity.Current.TraceStateString;
-
         properties.Headers = headers;
 
         try
@@ -594,6 +590,8 @@ public class RabbitMQMessageBus : MessageBusBase<RabbitMQMessageBusOptions>
         _logger.LogInformation("Publisher connection recovery succeeded");
         return Task.CompletedTask;
     }
+
+    protected override string MessagingSystem => "rabbitmq";
 
     protected override async Task PublishImplAsync(string messageType, object message, MessageOptions options, CancellationToken cancellationToken)
     {
