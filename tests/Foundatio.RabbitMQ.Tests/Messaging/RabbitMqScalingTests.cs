@@ -408,7 +408,7 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
         await Task.Delay(TimeSpan.FromSeconds(1), TestCancellationToken);
 
         // Act
-        using var publishCts = new CancellationTokenSource();
+        using var publishCts = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         int publishCount = 0;
 
         var publishTask = Task.Run(async () =>
@@ -435,27 +435,33 @@ public class RabbitMqScalingTests(AspireFixture fixture, ITestOutputHelper outpu
             }
         }, publishCts.Token);
 
-        await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
-
-        string[] nodeOrder = ["chaos-1", "chaos-2", "chaos-3"];
-        foreach (string node in nodeOrder)
+        try
         {
-            _logger.LogInformation("Rolling restart: stopping {Node}", node);
-            await Chaos.StopNodeAsync(node, TestCancellationToken);
+            await Task.Delay(TimeSpan.FromSeconds(2), TestCancellationToken);
+            foreach (string node in new[] { "chaos-1", "chaos-2", "chaos-3" })
+            {
+                try
+                {
+                    await Chaos.StopNodeAsync(node, TestCancellationToken);
+                    await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
+                }
+                finally
+                {
+                    await Chaos.StartNodeAsync(node, TestCancellationToken);
+                    await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), TestCancellationToken);
+                }
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-
-            _logger.LogInformation("Rolling restart: starting {Node}", node);
-            await Chaos.StartNodeAsync(node, TestCancellationToken);
-            await Chaos.WaitForNodeReadyAsync(node, TimeSpan.FromSeconds(30), TestCancellationToken);
         }
-
-        await Task.Delay(TimeSpan.FromSeconds(5), TestCancellationToken);
-        await publishCts.CancelAsync();
-
-        try { await publishTask; }
-        catch (OperationCanceledException)
+        finally
         {
-            _logger.LogDebug("Publish task cancelled during shutdown (expected)");
+            await publishCts.CancelAsync();
+            try
+            {
+                await publishTask.WaitAsync(TimeSpan.FromSeconds(15), TestCancellationToken);
+            }
+            catch (OperationCanceledException) when (publishCts.IsCancellationRequested) { }
         }
 
         await Task.Delay(TimeSpan.FromSeconds(3), TestCancellationToken);

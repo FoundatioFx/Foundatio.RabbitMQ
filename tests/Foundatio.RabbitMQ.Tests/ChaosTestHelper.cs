@@ -141,6 +141,9 @@ public class ChaosTestHelper
     public Task SetBrokerRunningAsync(string resourceName, bool running, CancellationToken cancellationToken) =>
         DockerExecAsync(resourceName, running ? "rabbitmqctl start_app" : "rabbitmqctl stop_app", cancellationToken);
 
+    public Task<string> GetQuorumStatusAsync(string resourceName, string queue, CancellationToken cancellationToken) =>
+        DockerExecAsync(resourceName, $"rabbitmq-queues quorum_status {queue}", cancellationToken);
+
     private string ContainerName(string resourceName) => $"{_fixture.ContainerPrefix}-{resourceName}";
 
     private Task<string> DockerExecAsync(string resourceName, string command, CancellationToken cancellationToken)
